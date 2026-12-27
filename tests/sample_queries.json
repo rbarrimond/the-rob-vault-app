@@ -2,54 +2,72 @@
   {
     "intent": "list_items_by_stat",
     "filters": {
-      "statThreshold": {"gte": 65, "stat": "Discipline"},
-      "type": "armor",
-      "location": ["vault"],
-      "classType": "Warlock"
+      "statThreshold": {
+        "gte": 20,
+        "stat": "Health"
+      },
+      "location": [
+        "vault"
+      ]
     },
     "output": {
-      "includePerks": true,
+      "includePerks": false,
       "includeStats": true,
       "includeInstanceData": true
     },
-    "sort": {"field": "statValue", "direction": "desc"},
+    "sort": {
+      "field": "statValue",
+      "direction": "desc"
+    },
     "limit": 25
   },
   {
     "intent": "get_character_items",
     "filters": {
       "characterId": "123456789",
-      "type": "weapon"
+      "type": "Hand Cannon"
     },
     "output": {
       "includeStats": true,
       "includeInstanceData": false
     },
-    "sort": {"field": "itemName", "direction": "asc"},
+    "sort": {
+      "field": "itemName",
+      "direction": "asc"
+    },
     "limit": 10
   },
   {
     "intent": "find_vault_exotics",
     "filters": {
-      "type": "exotic",
-      "location": ["vault"]
+      "tier": "Exotic",
+      "location": [
+        "vault"
+      ]
     },
     "output": {
       "includePerks": true
     },
-    "sort": {"field": "itemTier", "direction": "desc"},
+    "sort": {
+      "field": "itemName",
+      "direction": "asc"
+    },
     "limit": 5
   },
   {
     "intent": "list_items_by_power",
     "filters": {
-      "powerThreshold": {"gte": 1800},
-      "type": "armor"
+      "powerThreshold": {
+        "gte": 1800
+      }
     },
     "output": {
       "includeStats": true
     },
-    "sort": {"field": "powerValue", "direction": "desc"},
+    "sort": {
+      "field": "powerValue",
+      "direction": "desc"
+    },
     "limit": 15
   }
 ]

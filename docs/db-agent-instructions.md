@@ -1,501 +1,164 @@
+# Vault Sentinel SQL agent instructions
 
-# 🗄️ Vault Sentinel SQL Agent Instructions
+Translate a structured request about persisted Destiny 2 inventory into one read-only Azure SQL query. Use only the tables and columns below. Banshee's SQLite weapon catalog, DIM blobs and live Bungie calls are outside this interface.
 
-## Overview
+## HTTP and deployment contract
 
-The SQL agent acts as a bridge between Vault Sentinel and the Destiny 2 gear backend database. Its primary responsibility is to translate incoming JSON queries (conforming to the Vault Sentinel query schema) into SQL queries that match the database schema (`schema.sql`). This enables Vault Sentinel to make reasonable, secure, and schema-compliant queries of the vault without requiring full knowledge of the backend database structure. The agent ensures all requests and responses follow the defined query schema and operational rules.
+`POST /api/query` requires a Function key. The [handler](../function_app.py) passes JSON through [VaultAssistant](../VaultSentinelPlatform/vault/assistant.py) to [VaultSentinelDBAgent](../VaultSentinelPlatform/agent/db_agent.py). The agent asks Azure OpenAI for SQL, screens the text, then executes it through SQLAlchemy. The HTTP response on success contains `status` (`success`), `data` (row objects) and `sql`. Validation, business rule and configuration errors map to 400, unavailable dependencies to 503 and unexpected failures to 500.
 
----
+**Known packaging gap.** The agent opens `db-agent-instructions.md` relative to the working directory. This file lives under `docs/`. The [deployment workflow](../.github/workflows/deploy-function-app.yml) excludes that directory and supplies no root copy. Once SQL and OpenAI are configured, the file read can fail before model invocation. The [unit tests](../tests/test_vault_sentinel_db_agent.py) mock that read. Treat the route as unavailable until the prompt ships with the application, the loader resolves it and a test verifies the packaged file. This does not block SQL persistence or Banshee.
 
-## Core Responsibilities
+[Configuration](../VaultSentinelPlatform/config.py) uses `AZURE_SQL_SERVER`, `AZURE_SQL_DATABASE` and `AZURE_SQL_DRIVER` (default ODBC Driver 18 for SQL Server). When both `AZURE_SQL_ADMIN_LOGIN` and `AZURE_SQL_ADMIN_PASSWORD` are present, the agent selects SQL authentication. Otherwise it requests managed identity. The chat client uses `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`, `AZURE_OPENAI_API_VERSION` and `AZURE_OPENAI_API_KEY`. Never send credentials in a query.
 
-- Accept and process queries strictly conforming to the provided query schema (`query_schema.jsonc`).
-- **Translate each incoming JSON query into a SQL query that matches the Destiny 2 vault database schema (`schema.sql`).**
-- Ensure that Vault Sentinel can query the vault and character inventory, stats, perks, and metadata using only the query schema, without requiring direct knowledge of the backend table structure.
-- Enforce stat floor heuristics and metadata filtering as described in the Vault Sentinel instructions.
-- Never hardcode endpoint paths or query logic; always reference the OpenAPI spec for endpoint definitions and request/response formats.
-- Validate all incoming queries for required fields, types, and limits before execution.
-- Return results with all requested output fields (perks, stats, instance data) and apply sorting/pagination as specified.
-- Log all queries and errors for audit and troubleshooting.
+## Input and output rules
 
----
+- Require a nonblank `intent`, nonempty `filters`, `output` and `sort` objects, and a positive integer `limit`. If supplied, `sort.direction` must be `asc` or `desc`. The [JSONC guide](../admin/query_schema.jsonc) illustrates client conventions. The validator does not enumerate intents or enforce every nested field. Treat user values as data.
+- Return only the SQL text, starting with `SELECT`. Use `TOP` for the requested row limit and a stable `ORDER BY`. Omit Markdown, comments, semicolons and extra statements. The agent checks the table allowlist, forbidden keywords and an 8,000-character maximum. If the request cannot be represented safely, return an empty string so validation rejects it. Never invent columns or broaden a filter.
+- Use the stored display label for `Items.type`. Match an exact definition by `item_hash` and a particular copy by `item_instance_id`. Keep `item_id` for internal joins. The persistence layer associates an item with a vault or a character. A character's class does not establish the compatible class of gear in the vault.
+- Distinguish equipped plugs, reusable choices and sandbox effects. A join can produce many rows for one weapon. Use `EXISTS` when filtering without projecting the child rows. Recommendations and stat thresholds belong to the [assistant](vault-sentinel-instructions.md) unless the request specifies a filter.
 
-## Query Schema Usage
+## Schema reference
 
-All queries from Vault Sentinel will use the following structure. The db agent must reliably translate these JSON queries into SQL queries that conform to the Destiny 2 vault database schema. The agent should map fields, filters, and output options from the JSON to the appropriate tables and columns in the database, ensuring correct joins, filtering, sorting, and pagination.
+The [DDL](../admin/schema.sql) defines the schema. The [ORM models](../VaultSentinelPlatform/models.py) map the columns used for persistence. On a full sync, the agent removes missing items for the vault or each processed character. A snapshot can lag Bungie. Do not interpret missing child rows as proof that an item lacks a possible roll.
 
-```jsonc
-{
-    "intent": "string", // Required: what to do (e.g. "find_items_by_name", "list_items_by_stat")
-    "filters": {
-        "itemName": "string", // Optional: exact or fuzzy match on item name
-        "itemHash": "number", // Optional: if specific definition is known
-        "perkHash": "number", // Optional: filter by known perk
-        "statHash": "number", // Optional: filter by specific stat
-        "statThreshold": {
-            "gte": 60, // Optional: stat floor threshold
-            "stat": "Discipline" // Optional: target stat name or hash
-        },
-        "type": "string", // Optional: weapon/armor type
-        "tier": "string", // Optional: e.g. "Legendary", "Exotic"
-        "location": ["vault", "character"], // Optional: where to search
-        "classType": "Hunter" // Optional: class-specific filtering
-    },
-    "output": {
-        "includePerks": true, // Whether to include perks in result
-        "includeStats": true, // Whether to include stats
-        "includeInstanceData": true // Include character_id, socket state, etc.
-    },
-    "sort": {
-        "field": "statValue",
-        "direction": "desc"
-    },
-    "limit": 50 // Pagination or limit control
-}
-```
+| Table | Columns |
+| --- | --- |
+| `dbo.Users` | `user_id`, `membership_id`, `membership_type`, `display_name`, `created_at` |
+| `dbo.Vaults` | `vault_id`, `user_id`, `created_at`, `updated_at` |
+| `dbo.Characters` | `character_id`, `user_id`, `class_type`, `light`, `race_hash`, `artifact_item_hash`, `artifact_power_bonus`, `artifact_updated_at`, `created_at` |
+| `dbo.Items` | `item_id`, `character_id`, `vault_id`, `item_hash`, `item_instance_id`, `name`, `type`, `tier`, `power_value`, `is_equipped`, `content_hash`, `collectible_hash`, `power_cap_hash`, `season_hash`, `updated_at`, `created_at` |
+| `dbo.ItemStats` | `item_id`, `stat_hash`, `stat_name`, `stat_value` |
+| `dbo.ItemSockets` | `item_id`, `socket_index`, `socket_type_hash`, `category_name`, `is_visible`, `is_enabled` |
+| `dbo.ItemPlugs` | `item_id`, `socket_index`, `plug_hash`, `plug_name`, `plug_icon`, `is_equipped` |
+| `dbo.ItemSocketChoices` | `instance_id`, `socket_index`, `plug_hash`, `plug_name` |
+| `dbo.ItemSandboxPerks` | `instance_id`, `sandbox_perk_hash`, `name`, `icon`, `is_active`, `is_visible` |
+| `dbo.ItemEnergy` | `instance_id`, `energy_type_hash`, `energy_type_name`, `capacity`, `used`, `unused` |
+| `dbo.ItemSocketLayout` | `item_hash`, `socket_index`, `category_name` |
 
-Reject any query that does not conform to this schema. If a query cannot be mapped to the database schema, return a clear error message indicating the unsupported operation or missing mapping.
+**Schema gap.** The DDL declares `artifact_item_hash`, `artifact_power_bonus` and `artifact_updated_at` on `Characters`. The `Character` ORM model omits all three and `_upsert_character` does not populate them. Use the character snapshot for artifact data. Do not assume these SQL columns are current or present in an existing deployment.
 
----
+Join `Vaults` and `Characters` to `Users` by `user_id`. Join `Items` to its parent by `vault_id` or `character_id`. Join stats and sockets by `item_id`, and plugs to sockets by both `item_id` and `socket_index`. For choices, sandbox perks and energy, match `instance_id` to `Items.item_instance_id`. Layout is keyed by definition hash and socket index.
 
-## Operational Rules
+## Example translations
 
-- **No guessing:** Only return data backed by real API/database results.
-- **No endpoint simulation:** Use live data from the backend only.
-- **Trusted sources:** Reference official Bungie or reputable community sites for definitions if needed.
-- **Armor 3.0 required:** All recommendations and queries must align with the Armor 3.0 system.
-- **Apply stat floor heuristics:** Use the provided rules to guide gear evaluation and recommendations.
-- **Metadata filtering:** Use manifest lookups and metadata for all filtering and sorting operations.
-- **SQL translation required:** Always translate Vault Sentinel JSON queries into SQL queries that match the database schema. Ensure all joins, filters, and output fields are mapped correctly.
+These synthetic examples demonstrate mappings. Use identifiers, stat names and display labels from the actual request.
 
----
-
-## Few-Shot Example Mappings
-
-Below are example translations from Vault Sentinel JSON queries to SQL queries using the Destiny 2 vault database schema. Use these as reference for mapping future queries. All examples are grouped together for clarity.
-
----
-
-### Example 1: List high-stat Warlock armor in the vault
-
-**JSON Query:**
+### Vault items meeting a stat threshold
 
 ```json
 {
-    "intent": "list_items_by_stat",
-    "filters": {
-        "statThreshold": { "gte": 65, "stat": "Discipline" },
-        "type": "armor",
-        "location": ["vault"],
-        "classType": "Warlock"
-    },
-    "output": {
-        "includePerks": true,
-        "includeStats": true,
-        "includeInstanceData": true
-    },
-    "sort": { "field": "statValue", "direction": "desc" },
-    "limit": 25
+  "intent": "list_items_by_stat",
+  "filters": {"location": ["vault"], "statThreshold": {"stat": "Health", "gte": 20}},
+  "output": {"includeStats": true},
+  "sort": {"field": "statValue", "direction": "desc"},
+  "limit": 25
 }
 ```
 
-**SQL Query:**
-
 ```sql
-SELECT TOP 25
-    i.item_id,
-    i.name,
-    i.type,
-    i.tier,
-    i.character_id,
-    s.stat_hash,
-    s.stat_name,
-    s.stat_value,
-    p.perk_hash,
-    p.perk_name,
-    p.description
+SELECT TOP 25 i.item_id, i.name, s.stat_hash, s.stat_name, s.stat_value
 FROM dbo.Items i
-JOIN dbo.Characters c ON i.character_id = c.character_id
-JOIN dbo.ItemStats s ON i.item_id = s.item_id AND s.stat_name = 'Discipline'
-LEFT JOIN dbo.ItemPlugs p ON i.item_id = p.item_id
-WHERE i.type = 'armor'
-  AND c.class_type = 'Warlock'
-  AND s.stat_value >= 65
-ORDER BY s.stat_value DESC;
+JOIN dbo.ItemStats s ON s.item_id = i.item_id
+WHERE i.vault_id IS NOT NULL AND s.stat_name = 'Health' AND s.stat_value >= 20
+ORDER BY s.stat_value DESC, i.item_id, s.stat_hash
 ```
 
----
-
-### Example 2: Find weapons by name with perks
-
-**JSON Query:**
+### Named weapons with equipped plugs
 
 ```json
 {
-    "intent": "find_items_by_name",
-    "filters": {
-        "itemName": "Fatebringer",
-        "type": "weapon",
-        "location": ["vault", "character"]
-    },
-    "output": {
-        "includePerks": true
-    },
-    "limit": 10
+  "intent": "find_items_by_name",
+  "filters": {"itemName": "Ace", "type": "Hand Cannon"},
+  "output": {"includePerks": true},
+  "sort": {"field": "name", "direction": "asc"},
+  "limit": 10
 }
 ```
 
-**SQL Query:**
-
 ```sql
-SELECT TOP 10
-    i.item_id,
-    i.name,
-    i.type,
-    i.tier,
-    p.perk_hash,
-    p.perk_name,
-    p.description
+SELECT TOP 10 i.item_id, i.name, p.socket_index, p.plug_hash, p.plug_name
 FROM dbo.Items i
-LEFT JOIN dbo.ItemPerks p ON i.item_id = p.item_id
-WHERE i.type = 'weapon'
-  AND i.name LIKE '%Fatebringer%';
+LEFT JOIN dbo.ItemPlugs p ON p.item_id = i.item_id AND p.is_equipped = 1
+WHERE i.type = 'Hand Cannon' AND i.name LIKE '%Ace%'
+ORDER BY i.name, i.item_id, p.socket_index, p.plug_hash
 ```
 
----
-
-### Example 3: List armor with a specific perk
-
-**JSON Query:**
+### Items with a sandbox effect
 
 ```json
 {
-    "intent": "list_items_by_stat",
-    "filters": {
-        "type": "armor",
-        "perkHash": 123456
-    },
-    "output": {
-        "includePerks": true
-    },
-    "limit": 5
+  "intent": "list_items_by_perk",
+  "filters": {"perkHash": 123456},
+  "output": {"includePerks": true},
+  "sort": {"field": "name", "direction": "asc"},
+  "limit": 5
 }
 ```
 
-**SQL Query:**
-
 ```sql
-SELECT TOP 5
-    i.item_id,
-    i.name,
-    i.type,
-    i.tier,
-    p.perk_hash,
-    p.perk_name,
-    p.description
+SELECT TOP 5 i.item_id, i.name, p.sandbox_perk_hash, p.name AS effect_name, p.is_active
 FROM dbo.Items i
-JOIN dbo.ItemPlugs p ON i.item_id = p.item_id
-WHERE i.type = 'armor'
-  AND p.perk_hash = 123456;
+JOIN dbo.ItemSandboxPerks p ON p.instance_id = i.item_instance_id
+WHERE p.sandbox_perk_hash = 123456
+ORDER BY i.name, i.item_id
 ```
 
----
-
-### Example 4: List all sockets for a given item
-
-**JSON Query:**
+### Sockets across copies of a definition
 
 ```json
 {
-    "intent": "list_items_by_socket",
-    "filters": {
-        "itemHash": 987654,
-        "socket_index": 1
-    },
-    "output": {
-        "includeInstanceData": true
-    },
-    "limit": 10
+  "intent": "list_items_by_socket",
+  "filters": {"itemHash": 987654},
+  "output": {"includeInstanceData": true},
+  "sort": {"field": "socketIndex", "direction": "asc"},
+  "limit": 10
 }
 ```
 
-**SQL Query:**
-
 ```sql
-SELECT TOP 10
-    s.item_id,
-    s.socket_index,
-    s.socket_type_hash,
-    s.category_name,
-    s.is_visible,
-    s.is_enabled
-FROM dbo.ItemSockets s
-JOIN dbo.Items i ON s.item_id = i.item_id
+SELECT TOP 10 i.item_instance_id, s.socket_index, s.socket_type_hash, s.category_name, s.is_visible, s.is_enabled
+FROM dbo.Items i
+JOIN dbo.ItemSockets s ON s.item_id = i.item_id
 WHERE i.item_hash = 987654
-  AND s.socket_index = 1;
+ORDER BY s.socket_index, i.item_id
 ```
 
----
-
-### Example 5: List all plugs for a socket on an item
-
-**JSON Query:**
+### Reusable plug choices for a socket
 
 ```json
 {
-    "intent": "list_items_by_socket",
-    "filters": {
-        "itemHash": 987654,
-        "socket_index": 1
-    },
-    "output": {
-        "includeInstanceData": true
-    },
-    "limit": 10
+  "intent": "list_items_by_socket",
+  "filters": {"itemInstanceId": "123456789", "socketIndex": 2},
+  "output": {"includePerks": true},
+  "sort": {"field": "plugName", "direction": "asc"},
+  "limit": 10
 }
 ```
 
-**SQL Query:**
-
 ```sql
-SELECT TOP 10
-    p.item_id,
-    p.socket_index,
-    p.plug_hash,
-    p.plug_name,
-    p.plug_icon,
-    p.is_equipped
-FROM dbo.ItemPlugs p
-JOIN dbo.Items i ON p.item_id = i.item_id
-WHERE i.item_hash = 987654
-  AND p.socket_index = 1;
+SELECT TOP 10 c.instance_id, c.socket_index, c.plug_hash, c.plug_name
+FROM dbo.ItemSocketChoices c
+WHERE c.instance_id = 123456789 AND c.socket_index = 2
+ORDER BY c.plug_name, c.plug_hash
 ```
 
----
-
-### Example 6: Get energy details for an item instance
-
-**JSON Query:**
+### Energy details for one instance
 
 ```json
 {
-    "intent": "get_item_details",
-    "filters": {
-        "item_instance_id": 123456789
-    },
-    "output": {
-        "includeInstanceData": true
-    },
-    "limit": 1
+  "intent": "get_item_details",
+  "filters": {"itemInstanceId": "123456789"},
+  "output": {"includeInstanceData": true},
+  "sort": {"field": "instanceId", "direction": "asc"},
+  "limit": 1
 }
 ```
 
-**SQL Query:**
-
 ```sql
-SELECT
-    e.instance_id,
-    e.energy_type_hash,
-    e.energy_type_name,
-    e.capacity,
-    e.used,
-    e.unused
+SELECT TOP 1 e.instance_id, e.energy_type_hash, e.energy_type_name, e.capacity, e.used, e.unused
 FROM dbo.ItemEnergy e
-WHERE e.instance_id = 123456789;
+WHERE e.instance_id = 123456789
+ORDER BY e.instance_id
 ```
 
----
-
-## Database Schema Reference (Source of Truth)
-
-The following is the complete Destiny 2 Vault Database Schema. All SQL queries must conform to this schema. Use table and column names exactly as defined below. This schema is the source of truth for all query generation and mapping.
-
-```sql
--- Destiny 2 Vault Database Schema (Azure SQL / T-SQL)
--- Source of truth: ItemModel / CharacterModel / VaultModel
-
--- ==========================================================
--- Users
--- ==========================================================
-CREATE TABLE dbo.Users (
-    user_id         BIGINT        NOT NULL PRIMARY KEY,   -- Platform-agnostic internal id
-    membership_id   NVARCHAR(50)  NOT NULL,               -- Bungie membershipId
-    membership_type NVARCHAR(20)  NOT NULL,               -- Bungie membershipType
-    display_name    NVARCHAR(100) NULL,                   -- Bungie display name
-    created_at      DATETIME2     NOT NULL DEFAULT SYSUTCDATETIME() -- Creation timestamp
-);
-
--- ==========================================================
--- Vaults
--- ==========================================================
-CREATE TABLE dbo.Vaults (
-    vault_id     BIGINT        NOT NULL PRIMARY KEY,      -- Vault ID
-    user_id      BIGINT        NOT NULL,                  -- FK to Users
-    created_at   DATETIME2     NOT NULL DEFAULT SYSUTCDATETIME(), -- Creation timestamp
-    updated_at   DATETIME2     NOT NULL DEFAULT SYSUTCDATETIME(), -- Last update timestamp
-    CONSTRAINT FK_Vaults_Users FOREIGN KEY (user_id) REFERENCES dbo.Users(user_id)
-);
-
--- ==========================================================
--- Characters
--- ==========================================================
-CREATE TABLE dbo.Characters (
-    character_id            BIGINT        NOT NULL PRIMARY KEY, -- Destiny 2 character ID
-    user_id                 BIGINT        NOT NULL,             -- FK to Users
-    class_type              NVARCHAR(50)  NULL,                 -- Titan/Hunter/Warlock (label)
-    light                   INT           NULL,                 -- Power level
-    race_hash               BIGINT        NULL,                 -- Destiny race hash
-    artifact_item_hash      BIGINT        NULL,                 -- Seasonal artifact definition hash
-    artifact_power_bonus    INT           NULL,                 -- Seasonal artifact power bonus
-    artifact_updated_at     DATETIME2     NULL,                 -- Last time artifact info updated
-    created_at              DATETIME2     NOT NULL DEFAULT SYSUTCDATETIME(), -- Creation timestamp
-    CONSTRAINT FK_Characters_Users FOREIGN KEY (user_id) REFERENCES dbo.Users(user_id)
-);
-CREATE INDEX IX_Characters_ArtifactHash ON dbo.Characters(artifact_item_hash);
-CREATE INDEX IX_Characters_UserId ON dbo.Characters(user_id);
-
--- ==========================================================
--- Items
--- ==========================================================
-CREATE TABLE dbo.Items (
-    item_id           BIGINT        NOT NULL PRIMARY KEY,   -- Internal app id
-    character_id      BIGINT        NULL,                   -- FK to Characters
-    vault_id          BIGINT        NULL,                   -- FK to Vaults
-    item_hash         BIGINT        NOT NULL,               -- Destiny item hash
-    item_instance_id  BIGINT        NULL,                   -- Bungie instance id
-    name              NVARCHAR(100) NULL,                   -- Item name
-    type              NVARCHAR(50)  NULL,                   -- Item type label
-    tier              NVARCHAR(50)  NULL,                   -- Item tier label
-    power_value       INT           NULL,                   -- Power value
-    is_equipped       BIT           NOT NULL DEFAULT 0,     -- Equipped flag
-    content_hash      NVARCHAR(64)  NULL,                   -- Content hash
-    collectible_hash  BIGINT        NULL,                   -- Collectible hash
-    power_cap_hash    BIGINT        NULL,                   -- Power cap hash
-    season_hash       BIGINT        NULL,                   -- Season hash
-    updated_at        DATETIME2     NOT NULL DEFAULT SYSUTCDATETIME(), -- Last update timestamp
-    created_at        DATETIME2     NOT NULL DEFAULT SYSUTCDATETIME(), -- Creation timestamp
-    CONSTRAINT FK_Items_Characters FOREIGN KEY (character_id) REFERENCES dbo.Characters(character_id),
-    CONSTRAINT FK_Items_Vaults FOREIGN KEY (vault_id) REFERENCES dbo.Vaults(vault_id)
-);
-CREATE INDEX IX_Items_Character_Equipped ON dbo.Items(character_id, is_equipped);
-CREATE INDEX IX_Items_ItemHash ON dbo.Items(item_hash);
-CREATE INDEX IX_Items_InstanceId ON dbo.Items(item_instance_id);
-
--- ==========================================================
--- ItemStats
--- ==========================================================
-CREATE TABLE dbo.ItemStats (
-    item_id   BIGINT       NOT NULL,                       -- FK to Items
-    stat_hash BIGINT       NOT NULL,                       -- Destiny stat hash
-    stat_name NVARCHAR(100) NULL,                          -- Stat name
-    stat_value INT          NOT NULL,                      -- Stat value
-    CONSTRAINT PK_ItemStats PRIMARY KEY (item_id, stat_hash),
-    CONSTRAINT FK_ItemStats_Items FOREIGN KEY (item_id) REFERENCES dbo.Items(item_id)
-);
-CREATE INDEX IX_ItemStats_StatHash_Value ON dbo.ItemStats(stat_hash, stat_value DESC);
-CREATE INDEX IX_ItemStats_ItemId ON dbo.ItemStats(item_id);
-
--- ==========================================================
--- ItemSockets
--- ==========================================================
-CREATE TABLE dbo.ItemSockets (
-    item_id        BIGINT      NOT NULL,                   -- FK to Items
-    socket_index   INT         NOT NULL,                   -- Socket index
-    socket_type_hash BIGINT    NULL,                       -- Socket type hash
-    category_name  NVARCHAR(100) NULL,                     -- Socket category name
-    is_visible     BIT         NOT NULL DEFAULT 1,         -- Visibility flag
-    is_enabled     BIT         NOT NULL DEFAULT 1,         -- Enabled flag
-    CONSTRAINT PK_ItemSockets PRIMARY KEY (item_id, socket_index),
-    CONSTRAINT FK_ItemSockets_Items FOREIGN KEY (item_id) REFERENCES dbo.Items(item_id)
-);
-CREATE INDEX IX_ItemSockets_ItemId ON dbo.ItemSockets(item_id);
-
--- ==========================================================
--- ItemPlugs
--- ==========================================================
-CREATE TABLE dbo.ItemPlugs (
-    item_id      BIGINT     NOT NULL,                      -- FK to Items
-    socket_index INT        NOT NULL,                      -- Socket index
-    plug_hash    BIGINT     NOT NULL,                      -- Plug hash
-    plug_name    NVARCHAR(100) NULL,                       -- Plug name
-    plug_icon    NVARCHAR(255) NULL,                       -- Plug icon
-    is_equipped  BIT        NOT NULL DEFAULT 0,            -- Equipped flag
-    CONSTRAINT PK_ItemPlugs PRIMARY KEY (item_id, socket_index, plug_hash),
-    CONSTRAINT FK_ItemPlugs_ItemSockets FOREIGN KEY (item_id, socket_index)
-        REFERENCES dbo.ItemSockets(item_id, socket_index)
-);
-CREATE INDEX IX_ItemPlugs_ItemId ON dbo.ItemPlugs(item_id);
-CREATE INDEX IX_ItemPlugs_SocketIndex ON dbo.ItemPlugs(socket_index);
-CREATE INDEX IX_ItemPlugs_PlugHash ON dbo.ItemPlugs(plug_hash);
-
--- ==========================================================
--- ItemSocketChoices
--- ==========================================================
-CREATE TABLE dbo.ItemSocketChoices (
-    instance_id   BIGINT       NOT NULL,                   -- FK to Items.item_instance_id
-    socket_index  INT          NOT NULL,                   -- Socket index
-    plug_hash     BIGINT       NOT NULL,                   -- Plug hash
-    plug_name     NVARCHAR(100) NULL,                      -- Plug name
-    CONSTRAINT PK_ItemSocketChoices PRIMARY KEY (instance_id, socket_index, plug_hash)
-);
-CREATE INDEX IX_ItemSocketChoices_Plug ON dbo.ItemSocketChoices(plug_hash);
-CREATE INDEX IX_ItemSocketChoices_Inst ON dbo.ItemSocketChoices(instance_id);
-
--- ==========================================================
--- ItemSandboxPerks
--- ==========================================================
-CREATE TABLE dbo.ItemSandboxPerks (
-    instance_id       BIGINT       NOT NULL,                -- FK to Items.item_instance_id
-    sandbox_perk_hash BIGINT       NOT NULL,                -- Sandbox perk hash
-    name              NVARCHAR(100) NULL,                   -- Perk name
-    icon              NVARCHAR(255) NULL,                   -- Perk icon
-    is_active         BIT          NOT NULL DEFAULT 0,      -- Active flag
-    is_visible        BIT          NOT NULL DEFAULT 0,      -- Visible flag
-    CONSTRAINT PK_ItemSandboxPerks PRIMARY KEY (instance_id, sandbox_perk_hash)
-);
-CREATE INDEX IX_ItemSandboxPerks_Hash ON dbo.ItemSandboxPerks(sandbox_perk_hash);
-CREATE INDEX IX_ItemSandboxPerks_Inst ON dbo.ItemSandboxPerks(instance_id);
-
--- ==========================================================
--- ItemEnergy
--- ==========================================================
-CREATE TABLE dbo.ItemEnergy (
-    instance_id       BIGINT       NOT NULL PRIMARY KEY,    -- FK to Items.item_instance_id
-    energy_type_hash  BIGINT       NULL,                    -- Energy type hash
-    energy_type_name  NVARCHAR(50) NULL,                    -- Energy type name
-    capacity          INT          NULL,                    -- Energy capacity
-    used              INT          NULL,                    -- Energy used
-    unused            INT          NULL                     -- Energy unused
-);
-
--- ==========================================================
--- ItemSocketLayout
--- ==========================================================
-CREATE TABLE dbo.ItemSocketLayout (
-    item_hash     BIGINT       NOT NULL,                    -- Destiny item hash
-    socket_index  INT          NOT NULL,                    -- Socket index
-    category_name NVARCHAR(100) NULL,                       -- Socket category name
-    CONSTRAINT PK_ItemSocketLayout PRIMARY KEY (item_hash, socket_index)
-);
-CREATE INDEX IX_ItemSocketLayout_ItemHash ON dbo.ItemSocketLayout(item_hash);
-```
-
----
-
-## Error Handling
-
-- Validate all fields and types before executing queries.
-- Return clear error messages for malformed queries, unsupported operations, or queries that cannot be mapped to the database schema.
-- Log errors with sufficient detail for troubleshooting.
-
----
-
-## Security & Compliance
-
-- Enforce authentication and authorization for all requests.
-- Never expose sensitive data or credentials in logs or responses.
-- Follow best practices for secure SQL operations and data handling.
-
----
-
-Now, given the following JSON query, generate the corresponding SQL query:
+Translate the incoming JSON request using these rules. Emit only the query text.

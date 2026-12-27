@@ -1,7 +1,10 @@
 openapi: 3.1.0
 info:
   title: Destiny Vault Assistant API
-  version: 2.0.0
+  version: 3.0.0
+  description: |
+    Vault HTTP operations. Banshee uses native MCP and Entra OAuth separately.
+    Generated clients for v2 must update the inventory response types.
 servers:
   - url: https://therobvault.azure.barrimond.net/api
 security:
@@ -11,6 +14,7 @@ paths:
     get:
       summary: Health check endpoint for Azure monitoring with diagnostics
       operationId: healthCheck
+      security: []
       responses:
         "200":
           description: Health and diagnostics returned
@@ -21,28 +25,53 @@ paths:
       summary: OAuth callback (public)
       operationId: oauthCallback
       security: []
+      parameters:
+        - in: query
+          name: code
+          required: true
+          schema:
+            type: string
       responses:
         "200":
-          description: Auth complete
+          description: Sensitive callback page that initiates assistant initialization
+          content:
+            text/html:
+              schema:
+                type: string
+        "400":
+          description: Missing OAuth code
+        "500":
+          description: Token exchange failed
   /assistant/init:
     post:
-      summary: Initialize assistant session with access token
+      summary: Initialize from the stored Bungie session
       operationId: initializeAssistantSession
       security: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              properties: {}
-              additionalProperties:
-                $ref: '#/components/schemas/CharacterModel'
+      description: The handler uses the stored session and ignores the request body.
       responses:
         "200":
-          description: Assistant initialized
-        "400":
-          description: Failed to initialize user
+          description: Membership details, character summaries and manifest readiness
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                  membershipId:
+                    type: string
+                  membershipType:
+                    type: [string, integer]
+                  characters:
+                    type: object
+                    additionalProperties:
+                      type: object
+                  manifestReady:
+                    type: boolean
+        "404":
+          description: No Destiny membership found
+        default:
+          description: Character initialization failed
   /session:
     get:
       summary: Get current session info
@@ -65,6 +94,7 @@ paths:
     get:
       summary: Refresh the Bungie access token
       operationId: refreshBungieToken
+      description: The current session projection omits the refresh token, so this handler returns 403.
       responses:
         "200":
           description: Access token refreshed
@@ -99,13 +129,6 @@ paths:
           schema:
             type: boolean
           description: If true, response will be gzip-compressed regardless of Accept-Encoding header
-        - in: query
-          name: forceRefresh
-          required: false
-          schema:
-            type: boolean
-            default: false
-          description: If true, bypass cached decoded blobs and rebuild inventory before returning results
       responses:
         "200":
           description: Vault inventory returned
@@ -117,7 +140,12 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/VaultModel'
+                type: array
+                items:
+                  type: object
+                  additionalProperties: true
+        "400":
+          description: Invalid pagination parameters
         "500":
           description: Failed to get vault inventory
   /vault/decoded:
@@ -132,7 +160,7 @@ paths:
           required: false
           schema:
             type: boolean
-          description: If true, include perks for each item
+          description: Include perks when decoding. Cached items retain the prior selection.
         - in: query
           name: limit
           required: false
@@ -159,7 +187,7 @@ paths:
           schema:
             type: boolean
             default: false
-          description: If true, bypass cached decoded blobs and rebuild vault inventory before returning results
+          description: If true, bypass the decoded cache and rebuild from the raw vault blob before returning results
       responses:
         "200":
           description: Decoded vault inventory
@@ -171,7 +199,13 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/VaultModel'
+                type: array
+                items:
+                  $ref: '#/components/schemas/ItemModel'
+        "400":
+          description: Invalid pagination parameters
+        "404":
+          description: Raw inventory snapshot missing
         "500":
           description: Failed to decode vault
   /characters:
@@ -213,6 +247,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CharacterEquipmentModel'
+        "400":
+          description: Invalid pagination parameters
         "500":
           description: Failed to get character equipment
   /characters/decoded:
@@ -220,14 +256,14 @@ paths:
       summary: Decode Destiny 2 character equipment
       operationId: decodeCharacterEquipment
       description: |
-        Returns the decoded Destiny 2 character equipment. If the client sends an `Accept-Encoding: gzip` header or sets the `compress=true` query parameter, the response will be gzip-compressed and include a `Content-Encoding: gzip` header.
+        Returns an array of decoded characters. A cache hit can return the entire list without applying item pagination. If the client sends an `Accept-Encoding: gzip` header or sets the `compress=true` query parameter, the response will be gzip-compressed and include a `Content-Encoding: gzip` header.
       parameters:
         - in: query
           name: includePerks
           required: false
           schema:
             type: boolean
-          description: If true, include perks for each item
+          description: Include perks when decoding. Cached items retain the prior selection.
         - in: query
           name: limit
           required: false
@@ -254,7 +290,7 @@ paths:
           schema:
             type: boolean
             default: false
-          description: If true, bypass cached decoded blobs and rebuild character equipment before returning results
+          description: If true, bypass the decoded cache and rebuild from the raw character blob before returning results
       responses:
         "200":
           description: Decoded character equipment
@@ -266,7 +302,13 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/CharacterEquipmentModel'
+                type: array
+                items:
+                  $ref: '#/components/schemas/CharacterModel'
+        "400":
+          description: Invalid pagination parameters
+        "404":
+          description: Raw inventory snapshot missing
         "500":
           description: Failed to decode character equipment
   /manifest/item:
@@ -388,6 +430,7 @@ paths:
           application/json:
             schema:
               type: object
+              required: [membership_id, dim_backup]
               properties:
                 membership_id:
                   type: string
@@ -421,6 +464,7 @@ paths:
           application/json:
             schema:
               type: object
+              required: [filename, content]
               properties:
                 filename:
                   type: string
@@ -436,7 +480,8 @@ paths:
                   example: "SGVsbG8gd29ybGQh" # "Hello world!" base64
                 encoding:
                   type: string
-                  description: Encoding of the content (e.g., "base64" or "utf-8")
+                  enum: [base64, utf-8]
+                  default: utf-8
                   example: "base64"
       responses:
         "200":
@@ -479,7 +524,7 @@ paths:
     post:
       summary: Send a query to the Vault Sentinel DB Agent
       description: |
-        Accepts a JSON query conforming to the Vault Sentinel schema and returns the agent's response.
+        Requires SQL, Azure OpenAI and a packaged SQL prompt. The current deployment package omits the prompt.
       operationId: queryAgent
       requestBody:
         required: true
@@ -490,19 +535,28 @@ paths:
               properties:
                 intent:
                   type: string
+                  pattern: '\S'
                   description: Action to perform (e.g. "find_items_by_name", "list_items_by_stat")
                 filters:
                   type: object
+                  minProperties: 1
                   description: Query filters (see schema)
                 output:
                   type: object
+                  minProperties: 1
                   description: Output options
                 sort:
                   type: object
+                  minProperties: 1
+                  properties:
+                    direction:
+                      type: [string, "null"]
+                      enum: [asc, desc, null]
                   description: Sorting options
                 limit:
                   type: integer
-                  description: Pagination or limit control
+                  minimum: 1
+                  description: Maximum requested row count
               required:
                 - intent
                 - filters
@@ -516,14 +570,23 @@ paths:
             application/json:
               schema:
                 type: object
-                properties: {}
+                required: [status, data, sql]
+                properties:
+                  status:
+                    const: success
+                    type: string
+                  data:
+                    type: array
+                    items:
+                      type: object
+                  sql:
+                    type: string
         "400":
-          description: Invalid query or agent error
-          content:
-            application/json:
-              schema:
-                type: object
-                properties: {}
+          description: Invalid JSON, query, business rule or configuration
+        "500":
+          description: Unexpected failure such as a missing SQL prompt file
+        "503":
+          description: Database or model service unavailable
 components:
   securitySchemes:
     function_key:
@@ -552,6 +615,17 @@ components:
           type: object
           additionalProperties:
             type: integer
+        statDetails:
+          type: array
+          items:
+            type: object
+            properties:
+              hash:
+                type: integer
+              name:
+                type: string
+              value:
+                type: integer
         perks:
           type: object
           additionalProperties:
@@ -644,25 +718,37 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ItemModel'
+        race:
+          type: string
+        gender:
+          type: string
+        light:
+          type: integer
+        emblem:
+          type: string
+        emblemBackground:
+          type: string
+        level:
+          type: integer
+        lastPlayed:
+          type: string
+        artifact:
+          anyOf:
+            - $ref: '#/components/schemas/ItemModel'
+            - type: "null"
         data_version:
-          type:
-            - string
-            - "null"
+          type: [string, "null"]
           format: date-time
     CharacterEquipmentModel:
       type: object
-      properties: {}
+      description: Raw inventory grouped by character ID
       additionalProperties:
-        $ref: '#/components/schemas/CharacterModel'
-    VaultModel:
-      type: object
-      properties:
-        items:
-          type: array
+        type: object
+        properties:
+          characterId:
+            type: string
           items:
-            $ref: '#/components/schemas/ItemModel'
-        data_version:
-          type:
-            - string
-            - "null"
-          format: date-time
+            type: array
+            items:
+              type: object
+              additionalProperties: true
