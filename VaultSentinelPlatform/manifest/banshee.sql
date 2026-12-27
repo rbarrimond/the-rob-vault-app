@@ -20,13 +20,52 @@ WHERE json_extract(i.json,'$.itemType')=3;
 CREATE UNIQUE INDEX temp.bw_id ON banshee_weapon(weapon_hash);
 CREATE INDEX temp.bw_name ON banshee_weapon(weapon_name COLLATE NOCASE,weapon_hash);
 
+CREATE TEMP TABLE banshee_armor AS
+SELECT id & 4294967295 AS armor_hash,
+       json_extract(json,'$.displayProperties.name') AS armor_name,
+       json_extract(json,'$.itemTypeDisplayName') AS slot_name,
+       json_extract(json,'$.inventory.bucketTypeHash') AS bucket_hash,
+       json_extract(json,'$.inventory.tierTypeName') AS tier,
+       json_extract(json,'$.classType') AS class_type,
+       CASE json_extract(json,'$.classType') WHEN 0 THEN 'Titan' WHEN 1 THEN 'Hunter'
+            WHEN 2 THEN 'Warlock' WHEN 3 THEN 'Any' END AS class_name,
+       json_extract(json,'$.equippable') AS equippable,
+       json_extract(json,'$.redacted') AS redacted
+FROM main.DestinyInventoryItemDefinition WHERE json_extract(json,'$.itemType')=2;
+CREATE UNIQUE INDEX temp.ba_id ON banshee_armor(armor_hash);
+CREATE INDEX temp.ba_name ON banshee_armor(armor_name COLLATE NOCASE,armor_hash);
+
+CREATE TEMP VIEW banshee_equipment AS
+SELECT weapon_hash AS item_hash FROM banshee_weapon
+UNION ALL SELECT armor_hash FROM banshee_armor;
+
+CREATE TEMP TABLE banshee_membership AS
+SELECT m.value AS armor_hash,d.id & 4294967295 AS set_hash,
+       json_extract(d.json,'$.displayProperties.name') AS set_name
+FROM main.DestinyEquipableItemSetDefinition d, json_each(d.json,'$.setItems') m;
+CREATE INDEX temp.bm_id ON banshee_membership(armor_hash,set_hash);
+
+CREATE TEMP VIEW banshee_bonus AS
+SELECT d.id & 4294967295 AS set_hash,json_extract(b.value,'$.requiredSetCount') AS pieces,
+       json_extract(b.value,'$.sandboxPerkHash') AS perk_hash,
+       json_extract(p.json,'$.displayProperties.name') AS perk_name,
+       json_extract(p.json,'$.displayProperties.description') AS description
+FROM main.DestinyEquipableItemSetDefinition d JOIN json_each(d.json,'$.setPerks') b
+LEFT JOIN main.DestinySandboxPerkDefinition p
+ ON p.id=((json_extract(b.value,'$.sandboxPerkHash')+2147483648)&4294967295)-2147483648;
+
 CREATE TEMP TABLE banshee_plug AS
 SELECT id & 4294967295 AS plug_hash,
        json_extract(json,'$.displayProperties.name') AS plug_name,
        json_extract(json,'$.itemTypeDisplayName') AS plug_kind,
        json_extract(json,'$.plug.plugCategoryHash') AS category_hash,
        json_extract(json,'$.plug.plugCategoryIdentifier') AS identifier,
-       json_extract(json,'$.plug.isDummyPlug') AS dummy
+       json_extract(json,'$.plug.isDummyPlug') AS dummy,
+       json_extract(json,'$.displayProperties.description') AS plug_description,
+       json_extract(json,'$.plug.energyCost.energyCost') AS energy_cost,
+       json_extract(json,'$.plug.energyCost.energyTypeHash') AS energy_type_hash,
+       json_extract(json,'$.plug.insertionRules') AS insertion_rules,
+       json_extract(json,'$.plug.enabledRules') AS enabled_rules
 FROM main.DestinyInventoryItemDefinition WHERE json_type(json,'$.plug')='object';
 CREATE UNIQUE INDEX temp.bp_id ON banshee_plug(plug_hash);
 CREATE INDEX temp.bp_name ON banshee_plug(plug_name COLLATE NOCASE);
@@ -44,7 +83,7 @@ FROM main.DestinyInventoryItemDefinition i
 JOIN json_each(i.json,'$.perks') p
 LEFT JOIN main.DestinySandboxPerkDefinition d
  ON d.id=((json_extract(p.value,'$.perkHash')+2147483648)&4294967295)-2147483648
-WHERE (i.id & 4294967295) IN (SELECT weapon_hash FROM banshee_weapon)
+WHERE (i.id & 4294967295) IN (SELECT item_hash FROM banshee_equipment)
    OR (i.id & 4294967295) IN (SELECT plug_hash FROM banshee_plug);
 CREATE UNIQUE INDEX temp.bip_id ON banshee_item_perk(item_hash,perk_index);
 CREATE INDEX temp.bip_perk ON banshee_item_perk(perk_hash,item_hash);
@@ -56,43 +95,43 @@ FROM main.DestinySocketTypeDefinition t, json_each(t.json,'$.plugWhitelist') w;
 CREATE INDEX temp.bwl_id ON banshee_whitelist(type_hash,category_hash,identifier);
 
 CREATE TEMP TABLE bw_entries AS
-SELECT w.weapon_hash, 'entry' AS block, s.key AS slot, s.value AS doc
-FROM banshee_weapon w JOIN main.DestinyInventoryItemDefinition i
- ON i.id=((w.weapon_hash+2147483648)&4294967295)-2147483648
+SELECT w.item_hash, 'entry' AS block, s.key AS slot, s.value AS doc
+FROM banshee_equipment w JOIN main.DestinyInventoryItemDefinition i
+ ON i.id=((w.item_hash+2147483648)&4294967295)-2147483648
 JOIN json_each(i.json,'$.sockets.socketEntries') s
 UNION ALL
-SELECT w.weapon_hash, 'intrinsic', s.key, s.value
-FROM banshee_weapon w JOIN main.DestinyInventoryItemDefinition i
- ON i.id=((w.weapon_hash+2147483648)&4294967295)-2147483648
+SELECT w.item_hash, 'intrinsic', s.key, s.value
+FROM banshee_equipment w JOIN main.DestinyInventoryItemDefinition i
+ ON i.id=((w.item_hash+2147483648)&4294967295)-2147483648
 JOIN json_each(i.json,'$.sockets.intrinsicSockets') s;
 
 CREATE TEMP TABLE banshee_socket AS
-SELECT weapon_hash,block,slot,json_extract(doc,'$.socketTypeHash') AS type_hash,
+SELECT item_hash,block,slot,json_extract(doc,'$.socketTypeHash') AS type_hash,
        coalesce(json_extract(doc,'$.singleInitialItemHash'),json_extract(doc,'$.plugItemHash')) AS initial_hash,
        json_extract(doc,'$.randomizedPlugSetHash') AS random_set,
        json_extract(doc,'$.reusablePlugSetHash') AS reusable_set,
        json_extract(doc,'$.defaultVisible') AS visible,
        json_extract(doc,'$.plugSources') AS plug_sources
 FROM bw_entries;
-CREATE UNIQUE INDEX temp.bs_id ON banshee_socket(weapon_hash,block,slot);
+CREATE UNIQUE INDEX temp.bs_id ON banshee_socket(item_hash,block,slot);
 CREATE INDEX temp.bs_random ON banshee_socket(random_set);
 CREATE INDEX temp.bs_reusable ON banshee_socket(reusable_set);
 
 CREATE TEMP TABLE banshee_socket_category AS
-SELECT w.weapon_hash, 'entry' AS block, j.value AS slot,
+SELECT w.item_hash, 'entry' AS block, j.value AS slot,
        json_extract(c.value,'$.socketCategoryHash') AS socket_category_hash,
        json_extract(d.json,'$.displayProperties.name') AS socket_category
-FROM banshee_weapon w JOIN main.DestinyInventoryItemDefinition i
- ON i.id=((w.weapon_hash+2147483648)&4294967295)-2147483648
+FROM banshee_equipment w JOIN main.DestinyInventoryItemDefinition i
+ ON i.id=((w.item_hash+2147483648)&4294967295)-2147483648
 JOIN json_each(i.json,'$.sockets.socketCategories') c JOIN json_each(c.value,'$.socketIndexes') j
 LEFT JOIN main.DestinySocketCategoryDefinition d
  ON d.id=((json_extract(c.value,'$.socketCategoryHash')+2147483648)&4294967295)-2147483648;
-CREATE INDEX temp.bsc_id ON banshee_socket_category(weapon_hash,block,slot);
+CREATE INDEX temp.bsc_id ON banshee_socket_category(item_hash,block,slot);
 
 CREATE TEMP TABLE banshee_inline AS
-SELECT weapon_hash,block,slot,j.key AS position,json_extract(j.value,'$.plugItemHash') AS plug_hash
+SELECT item_hash,block,slot,j.key AS position,json_extract(j.value,'$.plugItemHash') AS plug_hash
 FROM bw_entries, json_each(doc,'$.reusablePlugItems') j;
-CREATE INDEX temp.bi_id ON banshee_inline(weapon_hash,block,slot);
+CREATE INDEX temp.bi_id ON banshee_inline(item_hash,block,slot);
 DROP TABLE temp.bw_entries;
 
 -- Shared sets are stored once. Avoid materializing all weapon x mod combinations.
@@ -107,22 +146,23 @@ CREATE UNIQUE INDEX temp.bpool_id ON banshee_pool(set_hash,position);
 CREATE INDEX temp.bpool_reverse ON banshee_pool(plug_hash,set_hash);
 
 CREATE TEMP VIEW banshee_source AS
-SELECT weapon_hash,block,slot,type_hash,initial_hash AS plug_hash,
+SELECT item_hash,block,slot,type_hash,initial_hash AS plug_hash,
        CASE block WHEN 'intrinsic' THEN 'intrinsic' ELSE 'initial' END AS source,
        NULL AS set_hash, NULL AS position,NULL AS can_roll
 FROM banshee_socket WHERE initial_hash>0
 UNION ALL
-SELECT weapon_hash,block,slot,type_hash,plug_hash,'inline',NULL,position,NULL
-FROM banshee_inline JOIN banshee_socket USING(weapon_hash,block,slot) WHERE plug_hash>0
+SELECT item_hash,block,slot,type_hash,plug_hash,'inline',NULL,position,NULL
+FROM banshee_inline JOIN banshee_socket USING(item_hash,block,slot) WHERE plug_hash>0
 UNION ALL
-SELECT weapon_hash,block,slot,type_hash,plug_hash,'random',set_hash,position,can_roll
+SELECT item_hash,block,slot,type_hash,plug_hash,'random',set_hash,position,can_roll
 FROM banshee_socket JOIN banshee_pool ON set_hash=random_set WHERE plug_hash>0 AND set_hash>0
 UNION ALL
-SELECT weapon_hash,block,slot,type_hash,plug_hash,'reusable',set_hash,position,can_roll
+SELECT item_hash,block,slot,type_hash,plug_hash,'reusable',set_hash,position,can_roll
 FROM banshee_socket JOIN banshee_pool ON set_hash=reusable_set WHERE plug_hash>0 AND set_hash>0;
 
 CREATE TEMP VIEW banshee_option AS
 SELECT s.*,p.plug_name,p.plug_kind,p.category_hash,p.identifier,p.dummy,
+ p.plug_description,p.energy_cost,p.energy_type_hash,p.insertion_rules,p.enabled_rules,
  CASE WHEN p.plug_hash IS NULL THEN
       CASE WHEN json_extract(i.json,'$.redacted') THEN 'redacted' ELSE 'missing_plug' END
       WHEN EXISTS(SELECT 1 FROM banshee_whitelist a WHERE a.type_hash=s.type_hash
@@ -137,8 +177,8 @@ LEFT JOIN main.DestinyInventoryItemDefinition i
 -- Only index explicitly rollable, compatible random options. A catalog candidate
 -- is independent of drop availability, unlocks or ownership.
 CREATE TEMP TABLE banshee_roll AS
-SELECT DISTINCT weapon_hash,slot,plug_hash,plug_name FROM banshee_option
-WHERE source='random' AND block='entry' AND can_roll=1 AND category_check='listed'
+SELECT DISTINCT item_hash AS weapon_hash,slot,plug_hash,plug_name FROM banshee_option
+WHERE item_hash IN (SELECT weapon_hash FROM banshee_weapon) AND source='random' AND block='entry' AND can_roll=1 AND category_check='listed'
  AND coalesce(dummy,0)=0;
 CREATE INDEX temp.br_name ON banshee_roll(plug_name COLLATE NOCASE,weapon_hash,slot);
 CREATE INDEX temp.br_weapon ON banshee_roll(weapon_hash,slot,plug_hash);

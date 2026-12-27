@@ -18,7 +18,7 @@ import jwt
 _LOG = logging.getLogger(__name__)
 _PATH = "/api/banshee/mcp"
 _METADATA = "/.well-known/oauth-protected-resource" + _PATH
-_SCOPE = "weapons.read"
+_SCOPE = "manifest.read"
 
 
 @dataclass(frozen=True)
@@ -47,7 +47,7 @@ def _access():
         scope = os.environ["BANSHEE_SCOPE"]
         if not re.fullmatch(r"[a-z0-9-]+\.azurewebsites\.net", host):
             return None
-        if not re.fullmatch(rf"api://{tenant}/banshee-[a-zA-Z0-9-]+/weapons\.read", scope):
+        if not re.fullmatch(rf"api://{tenant}/banshee-[a-zA-Z0-9-]+/{re.escape(_SCOPE)}", scope):
             return None
         if not os.environ.get("BANSHEE_LIMIT_TABLE"):
             return None

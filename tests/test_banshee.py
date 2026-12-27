@@ -8,7 +8,7 @@ import pytest
 
 from VaultSentinelPlatform.exceptions import DependencyUnavailableError
 from VaultSentinelPlatform.manifest import ManifestCache, ManifestSQLiteQueryService
-from VaultSentinelPlatform.manifest.banshee import WeaponQuery, prepare
+from VaultSentinelPlatform.manifest.banshee import CatalogQuery, prepare
 
 WEAPON = 4294967295
 
@@ -22,7 +22,7 @@ def manifest(name="Test Cannon"):
                    (signed, json.dumps({"hash": key, **fields})))
 
     for table in ("InventoryItem", "DamageType", "SandboxPerk", "SocketType",
-                  "SocketCategory", "PlugSet"):
+                  "SocketCategory", "PlugSet", "EquipableItemSet", "Stat"):
         db.execute(f"CREATE TABLE Destiny{table}Definition(id INTEGER PRIMARY KEY,json TEXT)")
     insert("DamageType", 2**31, displayProperties={"name": "Arc"})
     insert("SandboxPerk", 42, displayProperties={"name": "Effect", "description": "Details"})
@@ -45,6 +45,23 @@ def manifest(name="Test Cannon"):
                {"socketTypeHash": 0}],
                "intrinsicSockets": [{"socketTypeHash": 99, "plugItemHash": 11}],
                "socketCategories": [{"socketCategoryHash": 123, "socketIndexes": [0,1]}]})
+    insert("Stat", 89, displayProperties={"name": "Weapons"})
+    insert("InventoryItem", 16, itemType=19, displayProperties={"name": "Gunner"},
+           plug={"plugCategoryHash": 8, "plugCategoryIdentifier": "armor_archetypes"})
+    insert("SocketType", 98, plugWhitelist=[{"categoryHash": 8, "categoryIdentifier": "armor_archetypes"}])
+    insert("PlugSet", 103, reusablePlugItems=[{"plugItemHash": 16, "currentlyCanRoll": True}])
+    insert("InventoryItem", 17, itemType=19, displayProperties={"name": "Test Mod"},
+           plug={"plugCategoryHash": 7, "plugCategoryIdentifier": "frames", "energyCost": {"energyCost": 3},
+                 "insertionRules": [{"failureMessage": "Requires rank"}]},
+           investmentStats=[{"statTypeHash": 89, "value": 8}], perks=[{"perkHash": 42}])
+    insert("InventoryItem", 3000000000, itemType=2, classType=1, itemTypeDisplayName="Helmet",
+           inventory={"tierTypeName": "Legendary"}, displayProperties={"name": "Test Helm"},
+           sockets={"socketEntries": [{"socketTypeHash": 98, "randomizedPlugSetHash": 103},
+                                      {"socketTypeHash": 99, "singleInitialItemHash": 17}],
+                    "intrinsicSockets": [{"socketTypeHash": 99, "plugItemHash": 11}]})
+    insert("EquipableItemSet", 4000000000, displayProperties={"name": "Set A"}, setItems=[3000000000],
+           setPerks=[{"requiredSetCount": 2, "sandboxPerkHash": 42},
+                     {"requiredSetCount": 4, "sandboxPerkHash": 88}])
     db.commit()
     payload = db.serialize()
     db.close()
@@ -60,7 +77,7 @@ def service():
 
 def test_rolls_are_in_distinct_sockets(service):
     def search(**filters):
-        return service.query_weapons(WeaponQuery.parse(filters))["rows"]
+        return service.query_catalog(CatalogQuery.parse(filters))["rows"]
 
     result = search(perk="alpha", perk2="Gamma", name="CAN", type="Hand Cannon", damage="arc")
     assert [r["weapon_hash"] for r in result] == [WEAPON]
@@ -73,7 +90,7 @@ def test_rolls_are_in_distinct_sockets(service):
 
 def test_socket_sources_paging_and_effects(service):
     def read(**args):
-        return service.query_weapons(WeaponQuery.parse(args, str(WEAPON)))
+        return service.query_catalog(CatalogQuery.parse(args, str(WEAPON)))
     details = read()
     assert len(details["weaponEffects"]) == 1
     rows = details["rows"]
@@ -89,7 +106,7 @@ def test_socket_sources_paging_and_effects(service):
     assert rows[0]["categories"][0]["name"] == "WEAPON PERKS"
     assert [e["resolved"] for e in rows[0]["effects"]] == [1,0]
     with pytest.raises(KeyError):
-        service.query_weapons(WeaponQuery.parse({}, "123"))
+        service.query_catalog(CatalogQuery.parse({}, "123"))
 
 
 @pytest.mark.parametrize("params,key", [
@@ -99,18 +116,18 @@ def test_socket_sources_paging_and_effects(service):
 ])
 def test_reject_invalid_inputs(params,key):
     with pytest.raises(ValueError):
-        WeaponQuery.parse(params,key)
+        CatalogQuery.parse(params,key)
 
 
 def test_build_is_once_per_connection(service):
-    query = WeaponQuery.parse({})
+    query = CatalogQuery.parse({})
     with patch("VaultSentinelPlatform.manifest.query_service.prepare", wraps=prepare) as setup:
         with ThreadPoolExecutor(max_workers=5) as pool:
-            pages = list(pool.map(service.query_weapons,[query]*10))
+            pages = list(pool.map(service.query_catalog,[query]*10))
         assert all(p == pages[0] for p in pages)
         assert setup.call_count == 1
         service.close()
-        assert service.query_weapons(query) == pages[0]
+        assert service.query_catalog(query) == pages[0]
         assert setup.call_count == 2
 
 
@@ -118,10 +135,10 @@ def test_failed_build_can_retry(service):
     conn = service.connect()
     conn.execute("ALTER TABLE DestinyPlugSetDefinition RENAME TO temporarily_missing")
     with pytest.raises(DependencyUnavailableError):
-        service.query_weapons(WeaponQuery.parse({}))
+        service.query_catalog(CatalogQuery.parse({}))
     assert not conn.execute("SELECT name FROM sqlite_temp_schema WHERE name LIKE 'banshee_%'").fetchall()
     conn.execute("ALTER TABLE temporarily_missing RENAME TO DestinyPlugSetDefinition")
-    assert service.query_weapons(WeaponQuery.parse({}))["rows"]
+    assert service.query_catalog(CatalogQuery.parse({}))["rows"]
 
 
 def test_version_change_rebuilds_and_expired_failure_is_visible():
@@ -131,16 +148,16 @@ def test_version_change_rebuilds_and_expired_failure_is_visible():
     store.get_manifest_index.side_effect = [
         {"version": k, "sqlite_path": k} for k in ("v1","v1","v2")] + [None]
     store.load_manifest_bytes.side_effect = lambda v: manifest(name=v)
-    query = WeaponQuery.parse({})
+    query = CatalogQuery.parse({})
     try:
         for v in ["v1","v1","v2"]:
             cache._checked_at = float("-inf")
-            result = cache.query_weapons(query)
+            result = cache.query_catalog(query)
             assert result["manifestVersion"] == result["rows"][0]["weapon_name"] == v
         assert store.load_manifest_bytes.call_count == 2
         cache._checked_at = float("-inf")
         with pytest.raises(DependencyUnavailableError):
-            cache.query_weapons(query)
+            cache.query_catalog(query)
     finally:
         cache.close()
 
@@ -151,3 +168,25 @@ def test_failed_initialization_does_not_publish_singleton(monkeypatch):
         with pytest.raises(DependencyUnavailableError):
             ManifestCache.instance()
     assert ManifestCache._instance is None
+
+def test_armor_catalog(service):
+    def armor(item=None, **filters):
+        return service.query_catalog(CatalogQuery.parse(filters, item, armor=True))
+
+    found = armor(className="hunter", tier="Legendary", slotName="helmet", name="helm",
+                  archetype="gunner", setName="Set A")
+    assert [r["armor_hash"] for r in found["rows"]] == [3000000000]
+    assert not armor(className="Titan")["rows"]
+    key = "3000000000"
+    info = armor(key, plug="Test Mod")
+    assert [(b["pieces"], b["perk_name"]) for b in info["setBonuses"]] == [(2, "Effect"), (4, None)]
+    mod, = info["rows"]
+    assert mod["energy_cost"] == 3 and mod["investmentStats"][0]["stat_name"] == "Weapons"
+    assert mod["insertion_rules"][0]["failureMessage"] == "Requires rank"
+    assert armor(key, category="armor_archetypes")["rows"][0]["plug_name"] == "Gunner"
+    assert armor(key, source="intrinsic")["rows"][0]["effects"][0]["description"] == "Details"
+    assert armor(key, limit="1")["nextOffset"] == 1
+    with pytest.raises(KeyError):
+        armor(str(WEAPON))
+    with pytest.raises(KeyError):
+        service.query_catalog(CatalogQuery.parse({}, key))

@@ -9,13 +9,15 @@ from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
 
 from VaultSentinelPlatform.exceptions import DependencyUnavailableError
-from VaultSentinelPlatform.manifest.banshee import WeaponQuery
+from VaultSentinelPlatform.manifest.banshee import CatalogQuery
 from VaultSentinelPlatform.manifest.cache import ManifestCache
 
 _LOG = logging.getLogger(__name__)
 _SERVER = Server("banshee")
 _SEARCH = "searchBansheeWeapons"
 _SOCKETS = "getBansheeSockets"
+_ARMOR = "searchBansheeArmor"
+_ARMOR_SOCKETS = "getBansheeArmorSockets"
 _TEXT = {"type": "string", "minLength": 1, "maxLength": 128}
 _PAGE = {
     "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
@@ -40,17 +42,26 @@ async def list_tools():
         _tool(_SEARCH, "Search weapon definitions by name substring, exact type, damage or exact perk names. "
               "perk2 requires perk in a different socket. Results do not imply ownership or availability.",
               {k: _TEXT for k in ("name", "type", "damage", "perk", "perk2")}, []),
-        _tool(_SOCKETS, "Inspect a weapon's sockets, plug sources, compatibility and effects. "
-              "slot is zero-based. Use weapon_hash returned by search.",
-              {"weaponHash": {"type": "integer", "minimum": 1, "maximum": 4294967295},
-               "slot": {"type": "integer", "minimum": 0, "maximum": 65535},
-               "source": {"type": "string", "enum": ["initial", "intrinsic", "inline", "random", "reusable"]},
-               "plug": _TEXT}, ["weaponHash"]),
+        _tool(_ARMOR, "Find armor definitions by name substring or exact className, slotName "
+              "(e.g. Gauntlets), tier, setName or possible random archetype. No ownership data.",
+              {k: _TEXT for k in ("name", "className", "slotName", "tier", "setName", "archetype")}, []),
+        _socket_tool(_SOCKETS, "weaponHash", "Inspect weapon sockets, compatibility and effects."),
+        _socket_tool(_ARMOR_SOCKETS, "armorHash", "Inspect armor mods, costs, rules, exotic effects "
+                     "and set bonuses. Filter category by armor_archetypes, armor_stats or "
+                     "core.gear_systems.armor_tiering.plugs.tuning.mods. Options are not owned rolls."),
     ]
 
 
+def _socket_tool(name, key, description):
+    return _tool(name, description + " Use the hash from search. Slot is zero-based.",
+                 {key: {"type": "integer", "minimum": 1, "maximum": 4294967295},
+                  "slot": {"type": "integer", "minimum": 0, "maximum": 65535},
+                  "source": {"type": "string", "enum": ["initial", "intrinsic", "inline", "random", "reusable"]},
+                  "plug": _TEXT, "category": _TEXT}, [key])
+
+
 def _read(query):
-    return ManifestCache.instance().query_weapons(query)
+    return ManifestCache.instance().query_catalog(query)
 
 
 def _error(message):
@@ -59,23 +70,24 @@ def _error(message):
 
 @_SERVER.call_tool()
 async def call_tool(name, arguments):
-    if name not in (_SEARCH, _SOCKETS):
+    if name not in (_SEARCH, _SOCKETS, _ARMOR, _ARMOR_SOCKETS):
         return _error("Unknown Banshee tool.")
     fields = {k: str(v) for k, v in arguments.items()}
     try:
-        weapon = fields.pop("weaponHash") if name == _SOCKETS else None
-        query = WeaponQuery.parse(fields, weapon)
+        armor = name in (_ARMOR, _ARMOR_SOCKETS)
+        item = fields.pop("armorHash" if armor else "weaponHash") if name in (_SOCKETS, _ARMOR_SOCKETS) else None
+        query = CatalogQuery.parse(fields, item, armor=armor)
     except (ValueError, KeyError):
-        return _error("Invalid weapon filters. A second perk requires a first perk.")
+        return _error("Invalid equipment filters. A second perk requires a first perk.")
     try:
         return await asyncio.to_thread(_read, query)
     except KeyError:
-        return _error("Unknown weapon hash.")
+        return _error("Unknown equipment hash.")
     except DependencyUnavailableError:
-        return _error("Weapon catalog unavailable. Retry later.")
+        return _error("Equipment catalog unavailable. Retry later.")
     except Exception:
         _LOG.error("Banshee catalog request failed")
-        return _error("Weapon catalog request failed.")
+        return _error("Equipment catalog request failed.")
 
 
 async def handle(req: func.HttpRequest, host: str) -> func.HttpResponse:
