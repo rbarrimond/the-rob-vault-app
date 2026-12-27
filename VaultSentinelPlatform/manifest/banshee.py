@@ -185,12 +185,20 @@ WHERE item_hash=? AND block='entry' AND slot=? AND plug_hash=?
 _CALCULATE = """
 WITH inputs(item_hash,base) AS (
  SELECT :weapon,1 UNION ALL SELECT value,0 FROM json_each(:plugs)
+), investments AS (
+ SELECT base,i.stat_hash,i.value,
+        CASE WHEN i.conditional=0 THEN 1
+             WHEN NOT base AND i.item_hash=:intrinsic AND i.conditional=1 AND i.value=2
+              AND EXISTS (SELECT 1 FROM banshee_display d
+                          WHERE d.weapon_hash=:weapon AND d.stat_hash=i.stat_hash)
+             THEN 1 ELSE 0 END AS active
+ FROM inputs JOIN banshee_investment i USING(item_hash)
 ), totals AS (
  SELECT stat_hash,
-        sum(CASE WHEN base AND conditional=0 THEN value END) AS base_raw,
-        sum(CASE WHEN NOT base AND conditional=0 THEN value ELSE 0 END) AS modifier,
-        sum(CASE WHEN conditional IS NOT 0 THEN 1 ELSE 0 END) AS excluded_count
- FROM inputs JOIN banshee_investment USING(item_hash)
+        sum(CASE WHEN base AND active THEN value END) AS base_raw,
+        sum(CASE WHEN NOT base AND active THEN value ELSE 0 END) AS modifier,
+        sum(1-active) AS excluded_count
+ FROM investments
  GROUP BY stat_hash
 ), keys AS (
  SELECT stat_hash FROM totals UNION
@@ -234,8 +242,9 @@ FROM rounded ORDER BY stat_hash
 """
 
 
-def _calculate(cursor, weapon, plugs):
-    return [dict(r) for r in cursor.execute(_CALCULATE, {"weapon": weapon, "plugs": json.dumps(plugs)})]
+def _calculate(cursor, weapon, plugs, intrinsic=None):
+    params = {"weapon": weapon, "plugs": json.dumps(plugs), "intrinsic": intrinsic}
+    return [dict(r) for r in cursor.execute(_CALCULATE, params)]
 
 
 class InvalidRoll(ValueError):
@@ -246,10 +255,17 @@ class InvalidRoll(ValueError):
 class WeaponStatQuery:
     weapon: int
     selections: tuple[tuple[int, int], ...]
+    snapshot: EquippedSnapshot | None = None
 
     @classmethod
     def parse(cls, args):
-        if set(args) - {"weaponHash", "selections"}:
+        mode = args.get("mode", "theoretical")
+        if mode == "equipped":
+            if set(args) != {"mode", "weaponHash", "instance"}:
+                raise ValueError
+            snapshot = EquippedSnapshot.parse(args["instance"], args["weaponHash"])
+            return cls(args["weaponHash"], snapshot.enabled, snapshot)
+        if mode != "theoretical" or set(args) - {"weaponHash", "selections", "mode"}:
             raise ValueError
         weapon = args["weaponHash"]
         choices = args.get("selections", [])
@@ -275,13 +291,208 @@ class WeaponStatQuery:
         item = cursor.execute("SELECT * FROM banshee_weapon WHERE weapon_hash=?", (self.weapon,)).fetchone()
         if item is None:
             raise KeyError("Unknown weapon")
+        if self.snapshot:
+            return _equipped(cursor, dict(item), self.snapshot)
         chosen = []
         for slot, plug in self.selections:
             if not cursor.execute(_ELIGIBLE, (self.weapon, slot, plug)).fetchone():
                 raise InvalidRoll(f"Plug {plug} is not an eligible option for slot {slot}.")
-            name = cursor.execute("SELECT plug_name FROM banshee_plug WHERE plug_hash=?", (plug,)).fetchone()[0]
-            chosen.append({"slot": slot, "plug_hash": plug, "plug_name": name,
-                           "investmentStats": [dict(r) for r in cursor.execute(_STATS, (plug,))]})
-        return {"weapon": dict(item), "selections": chosen,
+            chosen.append(_selection(cursor, slot, plug))
+        return {"weapon": dict(item), "selections": chosen, "mode": "theoretical",
                 "stats": _calculate(cursor, self.weapon, [plug for _, plug in self.selections]),
                 "basis": "Base plus explicit entry slots only. Conditional and unknown activation excluded."}
+
+
+def _selection(cursor, slot, plug):
+    name = cursor.execute("SELECT plug_name FROM banshee_plug WHERE plug_hash=?", (plug,)).fetchone()[0]
+    return {"slot": slot, "plug_hash": plug, "plug_name": name,
+            "investmentStats": [dict(r) for r in cursor.execute(_STATS, (plug,))]}
+
+
+@dataclass(frozen=True)
+class EquippedSnapshot:
+    """Bounded caller evidence. Do not retain instance IDs or arbitrary item data."""
+    enabled: tuple[tuple[int, int], ...]
+    disabled: tuple[int, ...]
+    observed: dict[str, int]
+    weapon_level: int | None
+
+    @classmethod
+    def parse(cls, data, weapon):
+        if not isinstance(data, dict) or set(data) - {"weaponLevel"} != {
+                "itemHash", "itemInstanceId", "sockets", "stats"}:
+            raise ValueError
+        level = data.get("weaponLevel")
+        if "weaponLevel" in data and (type(level) is not int or not 1 <= level <= 0xFFFFFFFF):
+            raise ValueError
+        if (type(weapon) is not int or not 1 <= weapon <= 0xFFFFFFFF
+                or type(data["itemHash"]) is not int or data["itemHash"] != weapon):
+            raise ValueError
+        iid = data["itemInstanceId"]
+        if (not isinstance(iid, str) or not 1 <= len(iid) <= 20 or not iid.isascii()
+                or not iid.isdecimal() or not 0 < int(iid) < 2**64):
+            raise ValueError
+        stats, sockets = data["stats"], data["sockets"]
+        if not isinstance(stats, dict) or not 1 <= len(stats) <= 64:
+            raise ValueError
+        if any(not isinstance(k, str) or not 1 <= len(k) <= 128 or type(v) is not int
+               or not -100000 <= v <= 100000 for k, v in stats.items()):
+            raise ValueError
+        if not isinstance(sockets, list) or not 1 <= len(sockets) <= 64:
+            raise ValueError
+        slots = {}
+        for row in sockets:
+            if (not isinstance(row, dict) or "plugHash" not in row
+                    or set(row) - {"socketIndex", "plugHash", "enabled", "plug"}):
+                raise ValueError
+            slot, plug, enabled = row.get("socketIndex"), row.get("plugHash"), row.get("enabled")
+            if type(slot) is not int or not 0 <= slot <= 65535 or slot in slots or type(enabled) is not bool:
+                raise ValueError
+            if plug is not None and (type(plug) is not int or not 0 <= plug <= 0xFFFFFFFF):
+                raise ValueError
+            if enabled and not plug:
+                raise ValueError
+            slots[slot] = plug if enabled else None
+        active = tuple(sorted((k, v) for k, v in slots.items() if v))
+        if not active:
+            raise ValueError
+        return cls(active, tuple(sorted(k for k, v in slots.items() if not v)), stats.copy(), level)
+
+
+# Require a shared plug pool AND identical non-empty perk sets. A matching
+# display name or category alone is insufficient for an unlisted frame.
+_VARIANT = """
+SELECT min(a.set_hash) AS family
+FROM banshee_plug original JOIN banshee_plug variant
+ ON original.identifier='intrinsics' AND variant.identifier=original.identifier
+ AND variant.category_hash=original.category_hash AND variant.plug_name=original.plug_name
+JOIN banshee_pool a ON a.plug_hash=original.plug_hash
+JOIN banshee_pool b ON b.set_hash=a.set_hash AND b.plug_hash=variant.plug_hash
+WHERE original.plug_hash=:initial AND variant.plug_hash=:plug
+ AND EXISTS (SELECT 1 FROM banshee_item_perk WHERE item_hash=:initial AND resolved=1)
+ AND NOT EXISTS (SELECT perk_hash FROM banshee_item_perk WHERE item_hash=:initial
+                 EXCEPT SELECT perk_hash FROM banshee_item_perk WHERE item_hash=:plug)
+ AND NOT EXISTS (SELECT perk_hash FROM banshee_item_perk WHERE item_hash=:plug
+                 EXCEPT SELECT perk_hash FROM banshee_item_perk WHERE item_hash=:initial)
+"""
+
+_COMPATIBLE = """
+SELECT s.initial_hash,p.identifier,p.plug_name FROM banshee_socket s
+JOIN banshee_plug p ON p.plug_hash=? AND coalesce(p.dummy,0)=0
+JOIN banshee_whitelist w ON w.type_hash=s.type_hash
+ AND w.category_hash=p.category_hash AND w.identifier=p.identifier
+WHERE s.item_hash=? AND s.block='entry' AND s.slot=?
+"""
+
+# Enhancement sockets themselves also carry conditional investments. Their
+# presence signals enhancement, never a reason to add those investments.
+_ENHANCEMENTS = {2728416796: 3, 2728416797: 2, 2728416798: 1}
+_MARKERS = {"v400.plugs.weapons.masterworks", "crafting.plugs.frame_identifiers"}
+
+
+def _equipped(cursor, weapon, snapshot):
+    key = weapon["weapon_hash"]
+    slots = {r[0] for r in cursor.execute(
+        "SELECT slot FROM banshee_socket WHERE item_hash=? AND block='entry'", (key,))}
+    if slots != set(snapshot.disabled).union(slot for slot, _ in snapshot.enabled):
+        raise InvalidRoll("Supply the complete socket list for this weapon, including disabled slots.")
+
+    chosen = []
+    tier = None
+    frame = None
+    for slot, plug in snapshot.enabled:
+        info = cursor.execute(_COMPATIBLE, (plug, key, slot)).fetchone()
+        if not info:
+            raise InvalidRoll(f"Plug {plug} is incompatible with slot {slot}.")
+        row = _selection(cursor, slot, plug)
+        category = info["identifier"]
+        row.update(category=category, evidence="catalog")
+        if cursor.execute(_ELIGIBLE, (key, slot, plug)).fetchone():
+            if category == "crafting.plugs.weapons.mods.enhancers" and plug in _ENHANCEMENTS:
+                tier = _ENHANCEMENTS[plug]
+        elif category in _MARKERS and not info["plug_name"] and not row["investmentStats"]:
+            row["evidence"] = "statless_marker"
+        elif slot == 0 and category == "intrinsics" and plug != info["initial_hash"]:
+            family = cursor.execute(_VARIANT, {"initial": info["initial_hash"], "plug": plug}).fetchone()[0]
+            if family is None:
+                raise InvalidRoll("Equipped intrinsic does not match the weapon's frame family.")
+            row.update(evidence="instance_variant", familySetHash=family, originalHash=info["initial_hash"])
+        else:
+            raise InvalidRoll(f"Plug {plug} is not an eligible option for slot {slot}.")
+        if slot == 0 and category == "intrinsics":
+            frame = row
+        chosen.append(row)
+
+    if frame and frame["evidence"] == "instance_variant" and not tier:
+        raise InvalidRoll("Unlisted intrinsic requires an enabled catalog enhancement plug.")
+
+    prediction = _level_prediction(weapon, tier, snapshot.weapon_level)
+    plugs = [row["plug_hash"] for row in chosen]
+    baseline = _calculate(cursor, key, plugs)
+    stats, activation, evidence = baseline, "unresolved", []
+    if frame and tier:
+        stats, activation, evidence = _resolve_frame(
+            cursor, key, frame, plugs, baseline, snapshot.observed)
+    displayed = {s["stat_hash"] for s in stats if s["base_display"] is not None}
+    for row in chosen:
+        for mod in row["investmentStats"]:
+            if mod["conditional"] == 0:
+                continue
+            if row is frame and mod["conditional"] == 1 and mod["value"] == 2:
+                mod["activation"] = activation if mod["stat_hash"] in displayed else "not_applicable"
+            elif mod["conditional"] == 1 and row["category"] == "frames":
+                mod["activation"] = "runtime_excluded"
+            else:
+                mod["activation"] = "unresolved"
+
+    compared = {}
+    for stat in stats:
+        name = stat["stat_name"]
+        if name in snapshot.observed and stat["display_value"] is not None:
+            compared[name] = stat["display_value"] - snapshot.observed[name]
+    if not compared:
+        raise InvalidRoll("No comparable displayed stats in this snapshot.")
+    return {"mode": "equipped", "weapon": weapon, "selections": chosen, "stats": stats,
+            "basis": "Caller-supplied snapshot. Intrinsic bonus inferred only from consistent display evidence.",
+            "disabledSlots": list(snapshot.disabled), "intrinsicBonus": activation,
+            "intrinsicComparisons": evidence, "enhancementTier": tier, "levelHypothesis": prediction,
+            "displayDeltas": compared, "uncompared": sorted(snapshot.observed.keys() - compared.keys())}
+
+
+def _level_prediction(weapon, tier, level):
+    """Hypothesis from Enhancement 3 samples. Never use it to select the displayed stats."""
+    if tier != 3 or level is None:
+        return None
+    adept = (weapon["weapon_name"] or "").endswith(" (Adept)")
+    return {"weaponLevel": level, "adeptName": adept, "predictedActive": adept or level >= 20}
+
+
+def _resolve_frame(cursor, key, frame, plugs, baseline, observed):
+    """Compare two whole configurations. Never copy observed values into stats."""
+    mods = frame["investmentStats"]
+    primary = [m for m in mods if m["conditional"] == 0 and m["value"] == 10]
+    if frame["evidence"] == "instance_variant":
+        if len(primary) != 1:
+            raise InvalidRoll("The intrinsic lacks a unique primary +10 modifier.")
+        stat = next(s for s in baseline if s["stat_hash"] == primary[0]["stat_hash"])
+        name, expected = stat["stat_name"], stat["display_value"]
+        if expected is None or observed.get(name) != expected:
+            raise InvalidRoll(f"Unconfirmed intrinsic. {name} calculated {expected}, "
+                              f"observed {observed.get(name)}. Check conditional effects.")
+    if len(primary) != 1 or not any(m["conditional"] == 1 and m["value"] == 2 for m in mods):
+        return baseline, "unresolved", []
+    candidate = _calculate(cursor, key, plugs, frame["plug_hash"])
+    # A cap or a flat interpolation segment can hide a raw increase. Only
+    # visible differences can distinguish the two hypotheses.
+    evidence = [{"statHash": a["stat_hash"], "name": a["stat_name"],
+                 "withoutBonus": a["display_value"], "withBonus": b["display_value"],
+                 "observed": observed.get(a["stat_name"])}
+                for a, b in zip(baseline, candidate, strict=True) if a["modifier"] != b["modifier"]]
+    changed = [e for e in evidence if e["withoutBonus"] != e["withBonus"]]
+    if changed and all(e["observed"] is not None and e["withoutBonus"] is not None
+                       and e["withBonus"] is not None for e in changed):
+        if all(e["observed"] == e["withBonus"] for e in changed):
+            return candidate, "inferred_active", evidence
+        if all(e["observed"] == e["withoutBonus"] for e in changed):
+            return baseline, "inferred_inactive", evidence
+    return baseline, "unresolved", evidence

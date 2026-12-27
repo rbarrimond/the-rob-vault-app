@@ -256,3 +256,30 @@ def test_scope_isolation(signed_in, monkeypatch):
     assert not call(both, "searchBansheeArmor")["isError"]
     assert len(names(signed_in)) == 5
     assert len(names(limited)) == 3
+
+
+def test_equipped_roll_with_either_weapon_scope(monkeypatch, signed_in):
+    from test_equipped_rolls import DISPLAY, fixture_bytes, snapshot
+    from VaultSentinelPlatform.manifest.cache import ManifestCache
+
+    cache = ManifestCache()
+    cache._blob_store = Mock()
+    cache._blob_store.get_manifest_index.return_value = {"version": "fixture", "sqlite_path": "test"}
+    cache._blob_store.load_manifest_bytes.return_value = fixture_bytes()
+    monkeypatch.setattr(ManifestCache, "_instance", cache)
+    tool = "calculateBansheeWeaponStats"
+    try:
+        for bearer in (signed_in, token(scp="weapons.read")):
+            result = call(bearer, tool, **snapshot())
+            assert not result["isError"]
+            data = result["structuredContent"]
+            assert data["manifestVersion"] == "fixture"
+            assert data["intrinsicBonus"] == "inferred_active"
+            assert data["displayDeltas"] == dict.fromkeys(DISPLAY, 0)
+            assert call(bearer, tool, **snapshot(), selections=[])["isError"]
+            args = snapshot()
+            args["instance"]["sockets"].pop()
+            error = call(bearer, tool, **args)
+            assert error["isError"] and args["instance"]["itemInstanceId"] not in json.dumps(error)
+    finally:
+        cache.close()

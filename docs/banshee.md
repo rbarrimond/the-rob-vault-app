@@ -65,7 +65,7 @@ Request only `weapons.read` for weapon search, socket inspection and stat calcul
 | Tool | Inputs |
 | --- | --- |
 | `searchBansheeWeapons` | Optional `name` substring, exact `type`, `damage`, `perk` and `perk2`. A second perk requires the first and must occupy a different socket. |
-| `calculateBansheeWeaponStats` | Required `weaponHash`, optional `selections` of up to 64 distinct entry slots. Returns one unpaged result. |
+| `calculateBansheeWeaponStats` | Required `weaponHash`. Default `theoretical` mode takes up to 64 distinct entry `selections`. Use `equipped` mode with a single `instance` instead. |
 | `getBansheeSockets` | Required integer `weaponHash` (1–4294967295). Optional zero-based `slot` (0–65535), exact `plug` and `source` (initial, intrinsic, inline, random or reusable). |
 | `searchBansheeArmor` | Optional `name` substring and exact `className`, `slotName` (e.g. Gauntlets), `tier`, `setName`, `archetype` (rollable random option). |
 | `getBansheeArmorSockets` | Pass `armor_hash` as integer `armorHash`. Same optional filters as weapon sockets. Both socket tools also accept an exact plug category identifier via `category`. |
@@ -76,7 +76,7 @@ Armor detail includes `armor`, `armorEffects`, definition-level `investmentStats
 
 Use the search result’s `weapon_hash` as the socket tool’s `weaponHash`. Text filters take 1–128 characters. Search and socket tools return `manifestVersion`, `rows` and `nextOffset`. Use `limit` (1–200, default 50) and `offset` (0–1000000, default 0). A null next offset ends the result. Restart pagination if the version changes. Weapon socket responses include `weapon` and `weaponEffects`. Without a source or plug filter an empty socket has null option fields. Text filters follow SQLite's ASCII case folding. Invalid filters, missing definitions and catalog failures surface as tool errors.
 
-## Weapon stats and selected rolls
+## Theoretical weapon stats and selected rolls
 
 Use `getBansheeSockets` to read `baseStats`, the raw weapon `investmentStats`, and each plug’s `investmentStats`. Use the zero-based entry slot and unsigned plug hash together. Check that manifest versions match between calls. For example, pass the following to `calculateBansheeWeaponStats` for Waking Vigil with TrueSight HCS and Armor-Piercing Rounds.
 
@@ -95,6 +95,41 @@ In the tested manifest, Range rises from 37 to 45. RPM stays at 140 despite a ra
 - Each selected plug must be non-dummy and whitelisted for its slot with initial, inline, reusable or explicitly rollable random evidence. Repeated sources never multiply the modifier. This does not prove ownership, current availability, cross-slot crafting legality or activation in combat.
 - The response includes `manifestVersion`, `weapon`, `selections` and `stats`. Match by `stat_hash` even where the name is blank. The calculator sums unconditional modifiers before scaling. Conditional or unknown activation stays in the investment rows and contributes to `excluded_count` only.
 - `banshee_investment` stores ordered investments, `banshee_display` the published baseline and `banshee_curve` the stat group breakpoints. SQL uses piecewise linear interpolation rounded to the nearest even integer on ties. Inputs outside the curve clamp to its endpoints. With a missing raw base or curve, the tool preserves an unchanged published display value but leaves a modified display unknown. Check `scaling` before comparing values.
+
+## Equipped weapon reconciliation
+
+Use `mode: "equipped"` for the plugs installed on one item. Keep the default theoretical mode for possible rolls. Both scopes can run either mode.
+
+1. Match Destiny2MCP `search_inventory` and `get_item_details` by exact string `itemInstanceId`. Set `weaponHash` and `instance.itemHash` from that inventory result. Banshee validates the supplied data and discards the ID after parsing. The client is responsible for checking its source. Banshee has no account access.
+2. Supply `instance.itemInstanceId`, `instance.stats` (English display name to integer) and the complete `instance.sockets` array from that same item. Each entry needs `socketIndex`, `plugHash` and `enabled`. Include disabled slots, which contribute nothing. Omit `selections`. See the [offline fixture](../tests/test_equipped_rolls.py) for the request shape.
+3. Optionally supply `instance.weaponLevel` from the same item's Weapon Level objective (hash `3077315735`, field `progress` in plug objectives). Omit it when unavailable. Power, Enhancement tier and objective completion counts measure different things.
+
+### What the manifest establishes
+
+The instance can have a slot-zero intrinsic absent from that weapon's published options. The calculator checks the slot whitelist, intrinsic name and category, identical nonempty perk sets, a shared plug set including recipe sets, and an enabled, eligible Enhancement plug. The unlisted frame must have a unique unconditional +10 investment whose calculated display agrees with the snapshot. Other unlisted plugs fail except blank, statless masterwork and frame identifier markers. A family match never adds an option to theoretical searches.
+
+For example, Aisha's Care (`3969379530`) lists Heavy Burst `1634975868`. Heavy Burst `3456918063` shares set `884685727` and the same perks. The latter supplies +10 Stability and conditional +2 investments. The calculator uses the installed intrinsic once and excludes the Enhancement socket's own conditional investments.
+
+### What the snapshot can tell us
+
+SQLite computes two configurations before comparing them with observations. Both include unconditional investments. One also includes the intrinsic's conditional +2 rows for stats on this weapon. `intrinsicComparisons` shows both display values and the observation side by side.
+
+| Aisha's Care | Without secondary bonus | With secondary bonus | Observed |
+| --- | ---: | ---: | ---: |
+| Stability | 70 | 70 | 70 |
+| Range | 91 | 93 | 93 |
+| Handling | 48 | 50 | 50 |
+| Reload Speed | 50 | 52 | 52 |
+
+Every distinguishable display must agree with one configuration for `intrinsicBonus` to be `inferred_active` or `inferred_inactive`. Mixed evidence, missing distinguishing observations or a completely hidden change at the cap leave the bonus `unresolved` and excluded. Check `displayDeltas` (calculated minus observed), `uncompared` and per-investment `activation`. A zero delta can reflect the observations used to select the configuration. Runtime trait effects remain excluded. A mismatch on the primary investment rejects an unlisted intrinsic even when the secondary stats line up.
+
+### Experimental level hypothesis
+
+For Enhancement 3 only, `levelHypothesis` predicts the secondary bonus from weapon level 20 or higher or an English name ending in ` (Adept)`. The prediction uses no observed stats. It never determines the returned totals. Missing levels and other tiers yield a null hypothesis. Treat the threshold and Adept exception as provisional, especially for other naming conventions, crafted weapons and future manifests.
+
+In a read-only sample, the first 16 instances suggested the rule. Of 13 more instances, 12 reconciled with the prediction. The remaining Adept hand cannon matched the three secondary predictions but showed 100 Reload Speed against 52 calculated. A conditional Elemental Capacitor investment could account for the difference. Its activation was unverified. Across the 28 accepted instances, all 327 comparable values matched and three observations lacked a comparable display.
+
+For stronger evidence, compare the same regular weapon at levels 19 and 20 with unchanged sockets and subclass. Record the manifest version, both candidate displays and any conflicting effects. Test Adept weapons separately. Preserve contradictions as regression cases before expanding the rule.
 
 ## Validation and rollback
 

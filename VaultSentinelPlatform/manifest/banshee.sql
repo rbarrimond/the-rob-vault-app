@@ -161,14 +161,13 @@ FROM bw_entries, json_each(doc,'$.reusablePlugItems') j;
 CREATE INDEX temp.bi_id ON banshee_inline(item_hash,block,slot);
 DROP TABLE temp.bw_entries;
 
--- Shared sets are stored once. Avoid materializing all weapon x mod combinations.
+-- Include recipe-only sets as evidence of intrinsic families. Only sockets
+-- linked to this specific weapon can produce theoretical options below.
 CREATE TEMP TABLE banshee_pool AS
 SELECT i.id & 4294967295 AS set_hash,j.key AS position,
        json_extract(j.value,'$.plugItemHash') AS plug_hash,
        json_extract(j.value,'$.currentlyCanRoll') AS can_roll
-FROM main.DestinyPlugSetDefinition i, json_each(i.json,'$.reusablePlugItems') j
-WHERE (i.id & 4294967295) IN (
- SELECT random_set FROM banshee_socket UNION SELECT reusable_set FROM banshee_socket);
+FROM main.DestinyPlugSetDefinition i, json_each(i.json,'$.reusablePlugItems') j;
 CREATE UNIQUE INDEX temp.bpool_id ON banshee_pool(set_hash,position);
 CREATE INDEX temp.bpool_reverse ON banshee_pool(plug_hash,set_hash);
 
