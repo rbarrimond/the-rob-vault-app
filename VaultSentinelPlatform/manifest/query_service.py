@@ -11,6 +11,7 @@ from collections import defaultdict
 from typing import Any, Never, Optional, Sequence
 
 from VaultSentinelPlatform.common.helpers import normalize_item_hash
+from .upgrade_costs import UpgradeCostQuery
 from .banshee import CatalogQuery, WeaponStatQuery, prepare
 from VaultSentinelPlatform.config import BUNGIE_REQUIRED_DEFS
 from VaultSentinelPlatform.exceptions import DependencyUnavailableError
@@ -113,7 +114,7 @@ class ManifestSQLiteQueryService:
                 self._conn = None
                 self._banshee_ready = False
 
-    def query_catalog(self, query: CatalogQuery | WeaponStatQuery) -> dict:
+    def query_catalog(self, query: CatalogQuery | WeaponStatQuery | UpgradeCostQuery) -> dict:
         """Install the relational layer on first use for this connection."""
         with self._lock:
             conn = self._connect()

@@ -63,6 +63,7 @@ SELECT id & 4294967295 AS plug_hash,
        json_extract(json,'$.plug.plugCategoryIdentifier') AS identifier,
        json_extract(json,'$.plug.isDummyPlug') AS dummy,
        json_extract(json,'$.displayProperties.description') AS plug_description,
+       json_extract(json,'$.plug.insertionMaterialRequirementHash') AS insertion_cost,
        json_extract(json,'$.plug.energyCost.energyCost') AS energy_cost,
        json_extract(json,'$.plug.energyCost.energyTypeHash') AS energy_type_hash,
        json_extract(json,'$.plug.insertionRules') AS insertion_rules,
@@ -166,6 +167,7 @@ DROP TABLE temp.bw_entries;
 CREATE TEMP TABLE banshee_pool AS
 SELECT i.id & 4294967295 AS set_hash,j.key AS position,
        json_extract(j.value,'$.plugItemHash') AS plug_hash,
+       json_extract(j.value,'$.craftingRequirements') AS crafting,
        json_extract(j.value,'$.currentlyCanRoll') AS can_roll
 FROM main.DestinyPlugSetDefinition i, json_each(i.json,'$.reusablePlugItems') j;
 CREATE UNIQUE INDEX temp.bpool_id ON banshee_pool(set_hash,position);
@@ -185,6 +187,29 @@ FROM banshee_socket JOIN banshee_pool ON set_hash=random_set WHERE plug_hash>0 A
 UNION ALL
 SELECT item_hash,block,slot,type_hash,plug_hash,'reusable',set_hash,position,can_roll
 FROM banshee_socket JOIN banshee_pool ON set_hash=reusable_set WHERE plug_hash>0 AND set_hash>0;
+
+-- Recipe sockets belong to the recipe, not the resulting equipment definition.
+CREATE TEMP TABLE banshee_recipe AS
+SELECT json_extract(i.json,'$.crafting.outputItemHash') AS item_hash,
+       i.id & 4294967295 AS recipe_hash, j.key AS slot,
+       json_extract(j.value,'$.reusablePlugSetHash') AS set_hash
+FROM main.DestinyInventoryItemDefinition i
+JOIN json_each(i.json,'$.sockets.socketEntries') j
+WHERE json_extract(i.json,'$.itemType')=30;
+CREATE INDEX temp.br_output ON banshee_recipe(item_hash,slot);
+
+CREATE TEMP VIEW banshee_cost AS
+SELECT DISTINCT s.item_hash,'insertion' AS operation,NULL AS recipe_hash,
+       s.slot,s.plug_hash,p.plug_name,p.insertion_cost AS requirement_hash,NULL AS crafting
+FROM banshee_source s JOIN banshee_plug p USING(plug_hash)
+WHERE s.block='entry' AND p.insertion_cost>0 AND (s.source!='random' OR s.can_roll=1)
+UNION ALL
+SELECT DISTINCT r.item_hash,'crafting',r.recipe_hash,r.slot,b.plug_hash,p.plug_name,
+       h.value,b.crafting
+FROM banshee_recipe r JOIN banshee_pool b USING(set_hash)
+JOIN json_each(b.crafting,'$.materialRequirementHashes') h
+LEFT JOIN banshee_plug p USING(plug_hash)
+WHERE h.value>0;
 
 CREATE TEMP VIEW banshee_option AS
 SELECT s.*,p.plug_name,p.plug_kind,p.category_hash,p.identifier,p.dummy,

@@ -9,12 +9,14 @@ from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
 
 from VaultSentinelPlatform.exceptions import DependencyUnavailableError
+from VaultSentinelPlatform.manifest.upgrade_costs import UpgradeCostQuery
 from VaultSentinelPlatform.manifest.banshee import CatalogQuery, InvalidRoll, WeaponStatQuery
 from VaultSentinelPlatform.manifest.cache import ManifestCache
 
 _LOG = logging.getLogger(__name__)
 _SERVER = Server("banshee")
 _WEAPON_SERVER = Server("banshee")
+_COSTS = "getBansheeUpgradeCosts"
 _CALCULATE = "calculateBansheeWeaponStats"
 _SEARCH = "searchBansheeWeapons"
 _SOCKETS = "getBansheeSockets"
@@ -64,6 +66,17 @@ def _tool(name, description, fields, required, *, paged=True):
 @_SERVER.list_tools()
 async def list_tools():
     return [
+        _tool(_COSTS, "List weapon or armor material requirements by equipment itemHash. "
+              "Crafting slots belong to recipes. Insertion slots belong to equipment. "
+              "Each row is independent. No rows means unknown, never free. Optionally supply "
+              "Destiny2MCP totals by material hash. Missing balances are unknown.",
+              {"itemHash": _HASH, "slot": _SLOT, "plugHash": _HASH,
+               "operation": {"type": "string", "enum": ["crafting", "insertion"]},
+               "inventory": {"type": "array", "maxItems": 128, "items": {
+                   "type": "object", "additionalProperties": False, "required": ["itemHash", "quantity"],
+                   "properties": {"itemHash": _HASH, "quantity": {
+                       "type": "integer", "minimum": 0, "maximum": 9007199254740991}}}}},
+              ["itemHash"]),
         _tool(_CALCULATE, "Default theoretical mode adds explicit entry selections only. Omit selections "
               "for base stats. For equipped mode match Destiny2MCP search_inventory and get_item_details "
               "by itemInstanceId. Send instance with itemHash, string itemInstanceId, complete sockets "
@@ -108,10 +121,12 @@ def _error(message):
 
 @_SERVER.call_tool()
 async def call_tool(name, arguments):
-    if name not in (_SEARCH, _SOCKETS, _ARMOR, _ARMOR_SOCKETS, _CALCULATE):
+    if name not in (_SEARCH, _SOCKETS, _ARMOR, _ARMOR_SOCKETS, _CALCULATE, _COSTS):
         return _error("Unknown Banshee tool.")
     try:
-        if name == _CALCULATE:
+        if name == _COSTS:
+            query = UpgradeCostQuery.parse(arguments)
+        elif name == _CALCULATE:
             query = WeaponStatQuery.parse(arguments)
         else:
             fields = {k: str(v) for k, v in arguments.items()}
@@ -121,6 +136,8 @@ async def call_tool(name, arguments):
                 item = fields.pop("armorHash" if armor else "weaponHash")
             query = CatalogQuery.parse(fields, item, armor=armor)
     except (ValueError, KeyError):
+        if name == _COSTS:
+            return _error("Supply one equipment itemHash and at most one total per material hash.")
         if name == _CALCULATE:
             return _error("Use unique entry selections for theoretical mode or one complete instance for equipped mode.")
         return _error("Invalid equipment filters. A second perk requires a first perk.")

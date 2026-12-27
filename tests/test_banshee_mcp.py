@@ -124,7 +124,7 @@ def test_protocol(signed_in):
     assert request("notifications/initialized", bearer=signed_in).status_code == 202
     tools = json.loads(request(bearer=signed_in).get_body())["result"]["tools"]
     assert {t["name"] for t in tools} == {"calculateBansheeWeaponStats", "searchBansheeWeapons", "getBansheeSockets",
-                                           "searchBansheeArmor", "getBansheeArmorSockets"}
+                                           "searchBansheeArmor", "getBansheeArmorSockets", "getBansheeUpgradeCosts"}
     assert all(t["annotations"]["readOnlyHint"] and not t["inputSchema"]["additionalProperties"] for t in tools)
     assert auth._take.call_count == 3
 
@@ -214,7 +214,10 @@ def test_sdk_client_round_trip(monkeypatch, signed_in):
             async with streamable_http_client(URL, http_client=client) as (rx, tx, _):
                 async with ClientSession(rx, tx) as session:
                     await session.initialize()
-                    assert len((await session.list_tools()).tools) == 5
+                    assert len((await session.list_tools()).tools) == 6
+                    costs = await session.call_tool("getBansheeUpgradeCosts", {"itemHash": 3000000000})
+                    assert costs.structuredContent["rows"][0]["materials"][0]["name"] == "Glimmer"
+                    assert costs.structuredContent["manifestVersion"] == "fixture"
                     armor = await session.call_tool("searchBansheeArmor", {"className": "Hunter"})
                     key = armor.structuredContent["rows"][0]["armor_hash"]
                     mods = await session.call_tool("getBansheeArmorSockets", {"armorHash": key, "plug": "Test Mod"})
@@ -243,8 +246,9 @@ def test_scope_isolation(signed_in, monkeypatch):
     def names(bearer):
         return {t["name"] for t in json.loads(request(bearer=bearer).get_body())["result"]["tools"]}
 
-    assert len(names(both)) == 5
+    assert len(names(both)) == 6
     assert names(limited) == {"calculateBansheeWeaponStats", "searchBansheeWeapons", "getBansheeSockets"}
+    assert call(limited, "getBansheeUpgradeCosts", itemHash=1)["isError"]
     assert call(limited, "searchBansheeArmor", name="Helm")["isError"]
     assert call(limited, "getBansheeArmorSockets", armorHash=1)["isError"]
     read.assert_not_called()
@@ -254,7 +258,7 @@ def test_scope_isolation(signed_in, monkeypatch):
     assert not call(limited, "searchBansheeWeapons", name="Test")["isError"]
     assert not call(limited, "getBansheeSockets", weaponHash=1)["isError"]
     assert not call(both, "searchBansheeArmor")["isError"]
-    assert len(names(signed_in)) == 5
+    assert len(names(signed_in)) == 6
     assert len(names(limited)) == 3
 
 
@@ -283,3 +287,13 @@ def test_equipped_roll_with_either_weapon_scope(monkeypatch, signed_in):
             assert error["isError"] and args["instance"]["itemInstanceId"] not in json.dumps(error)
     finally:
         cache.close()
+
+
+def test_upgrade_input_validation(signed_in, monkeypatch):
+    read = Mock()
+    monkeypatch.setattr(mcp, "_read", read)
+    balance = {"itemHash": 1, "quantity": 2}
+    for args in ({"inventory": [balance, balance]}, {"operation": "delete"}, {"slot": -1},
+                 {"inventory": [{"itemHash": 1, "quantity": -1}]}, {"limit": 201}):
+        assert call(signed_in, "getBansheeUpgradeCosts", itemHash=1, **args)["isError"]
+    read.assert_not_called()

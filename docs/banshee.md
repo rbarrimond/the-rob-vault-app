@@ -58,7 +58,7 @@ The Functions host has an empty HTTP route prefix to serve discovery at the orig
 
 ## Permission levels
 
-Request only `weapons.read` for weapon search, socket inspection and stat calculations. The server hides armor tools and rejects direct calls to them for these tokens. Request `manifest.read` for all five tools. A token carrying both scopes gets full catalog access. Discovery lists both scopes, while the default challenge requests the full catalog.
+Request only `weapons.read` for weapon search, socket inspection and stat calculations. The server hides armor tools and the combined upgrade tool and rejects direct calls to them for these tokens. Request `manifest.read` for all six tools. A token carrying both scopes gets full catalog access. Discovery lists both scopes, while the default challenge requests the full catalog.
 
 ## Tool contract
 
@@ -69,6 +69,18 @@ Request only `weapons.read` for weapon search, socket inspection and stat calcul
 | `getBansheeSockets` | Required integer `weaponHash` (1–4294967295). Optional zero-based `slot` (0–65535), exact `plug` and `source` (initial, intrinsic, inline, random or reusable). |
 | `searchBansheeArmor` | Optional `name` substring and exact `className`, `slotName` (e.g. Gauntlets), `tier`, `setName`, `archetype` (rollable random option). |
 | `getBansheeArmorSockets` | Pass `armor_hash` as integer `armorHash`. Same optional filters as weapon sockets. Both socket tools also accept an exact plug category identifier via `category`. |
+| `getBansheeUpgradeCosts` | Requires `manifest.read`. Pass a weapon or armor definition as `itemHash`. Filter by `operation` (insertion or crafting), `slot` and `plugHash`. Optional `inventory` accepts up to 128 distinct material totals. |
+
+### Material requirements
+
+For The Supremacy, try `{"itemHash":2884596447,"operation":"crafting","plugHash":550838496}`.
+For Celestial Nighthawk, try `{"itemHash":1321354573,"slot":5,"plugHash":334475187,"inventory":[{"itemHash":3159615086,"quantity":5000},{"itemHash":4257549985,"quantity":2}]}`.
+The sample balances are illustrative. For a requirement of three Ascendant Shards, the second query reports one missing.
+
+Each row describes one requirement set. Crafting follows the recipe's output hash and reusable socket set. Its slot is relative to the recipe. Insertion follows an equipment entry socket and its plug. Shared pools can include incompatible plugs. Check the instance, unlock conditions and rules before recommending an upgrade. Never sum all alternatives or infer a complete tier progression. Armor energy capacity and energy costs are separate from material costs.
+
+`materials` preserves Bungie's counts and consumption flags. `fixedRequirements` groups positive constant quantities by hash, excluding omitted and virtual entries. Variable amounts, missing definitions and empty requirements prevent a positive affordability conclusion. A known deficit returns false even if another balance is missing. Otherwise missing balances produce null. Empty pages do not establish a free upgrade. Follow `nextOffset` until null.
+
 
 For example, search for `{"setName":"Thriving Survivor","slotName":"Gauntlets"}` and inspect one result with `plug` set to `Firepower`. Check the energy cost, insertion and enablement rules, source and category check. A category match alone cannot establish in-game eligibility. Look at initial plugs as well as intrinsic sockets for exotic effects.
 
@@ -133,6 +145,6 @@ For stronger evidence, compare the same regular weapon at levels 19 and 20 with 
 
 ## Validation and rollback
 
-Run `python -m pytest tests` and `python -m admin.check_banshee "$manifest"`. The SDK client test exercises initialization, tool listing and all five tools against SQLite in process using local signing keys. The manifest check independently expands the input JSON and checks every source row, position and perk reference.
+Run `python -m pytest tests` and `python -m admin.check_banshee "$manifest"`. The SDK client test exercises initialization, tool listing and all six tools against SQLite in process using local signing keys. The manifest check independently expands the input JSON and checks every source row, position and perk reference.
 
 After deployment check OAuth and reconnect in the actual client. Verify the existing health check, Bungie callback, key-protected Vault APIs and timer separately. Check cold initialization time and peak memory during a manifest refresh. To roll back, disable the connector and restore the previous Function App package including its matching host.json. Restore the matching worker scope and client grant as described in the infrastructure migration guide.

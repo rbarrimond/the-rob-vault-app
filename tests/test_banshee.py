@@ -8,6 +8,7 @@ import pytest
 
 from VaultSentinelPlatform.exceptions import DependencyUnavailableError
 from VaultSentinelPlatform.manifest import ManifestCache, ManifestSQLiteQueryService
+from VaultSentinelPlatform.manifest.upgrade_costs import UpgradeCostQuery
 from VaultSentinelPlatform.manifest.banshee import CatalogQuery, InvalidRoll, WeaponStatQuery, prepare
 
 WEAPON = 4294967295
@@ -69,6 +70,19 @@ def manifest(name="Test Cannon"):
     insert("EquipableItemSet", 4000000000, displayProperties={"name": "Set A"}, setItems=[3000000000],
            setPerks=[{"requiredSetCount": 2, "sandboxPerkHash": 42},
                      {"requiredSetCount": 4, "sandboxPerkHash": 88}])
+    db.execute("CREATE TABLE DestinyMaterialRequirementSetDefinition(id INTEGER PRIMARY KEY,json TEXT)")
+    insert("InventoryItem", 3159615086, displayProperties={"name": "Glimmer"})
+    insert("MaterialRequirementSet", 4000000001, materials=[
+        {"itemHash": 3159615086, "count": 500, "countIsConstant": True, "deleteOnAction": False}])
+    db.execute("""UPDATE DestinyInventoryItemDefinition
+                  SET json=json_set(json,'$.plug.insertionMaterialRequirementHash',4000000001)
+                  WHERE id IN (10,17)""")
+    insert("InventoryItem", 51, itemType=30, crafting={"outputItemHash": WEAPON},
+           sockets={"socketEntries": [{"reusablePlugSetHash": 104}]})
+    insert("PlugSet", 104, reusablePlugItems=[
+        {"plugItemHash": 11, "craftingRequirements": {
+            "requiredLevel": 4, "materialRequirementHashes": [4000000001]}},
+        {"plugItemHash": 12, "craftingRequirements": {"materialRequirementHashes": [999]}}])
     db.commit()
     payload = db.serialize()
     db.close()
@@ -251,3 +265,57 @@ def test_stat_caps_rounding_and_missing_data(service):
     db.execute("DELETE FROM banshee_investment WHERE item_hash=?", (WEAPON,))
     stat = service.query_catalog(query)["stats"][0]
     assert stat["scaling"] == "missing_base" and stat["raw_total"] is None
+
+
+def costs(service, item=WEAPON, **args):
+    return service.query_catalog(UpgradeCostQuery.parse({"itemHash": item, **args}))
+
+
+@pytest.mark.parametrize("item,plug", [(WEAPON, 10), (3000000000, 17)])
+def test_insertion_balances_and_duplicate_sources(service, item, plug):
+    rows = costs(service, item, operation="insertion")["rows"]
+    assert len(rows) == 1 and rows[0]["plug_hash"] == plug
+    assert rows[0]["hasRequiredMaterials"] is None
+    for owned in (0, 499, 500, 501):
+        row = costs(service, item, plugHash=plug,
+                    inventory=[{"itemHash": 3159615086, "quantity": owned}])["rows"][0]
+        assert row["hasRequiredMaterials"] is (owned >= 500)
+        assert row["fixedRequirements"][0]["missing"] == max(0, 500 - owned)
+        assert row["materials"][0]["deleteOnAction"] is False
+
+
+def test_recipe_link_paging_and_unknown_costs(service):
+    page = costs(service, operation="crafting", limit=1)
+    row, = page["rows"]
+    assert row["recipe_hash"] == 51 and row["crafting"]["requiredLevel"] == 4
+    assert page["nextOffset"] == 1
+    last = costs(service, operation="crafting", offset=1, limit=1)
+    assert last["nextOffset"] is None
+    missing, = last["rows"]
+    assert missing["requirement_hash"] == 999 and not missing["fullyResolved"]
+    assert missing["hasRequiredMaterials"] is None
+    assert costs(service, 3000000000, operation="crafting")["rows"] == []
+    assert costs(service, slot=8)["rows"] == []
+    with pytest.raises(KeyError):
+        costs(service, 10)
+
+
+@pytest.mark.parametrize("extra,resolved", [
+    ({"count": 0, "countIsConstant": False}, False),
+    ({"count": 0, "countIsConstant": True}, True),
+    ({"count": 1, "countIsConstant": True, "hasVirtualStackSize": True}, False),
+    ({"count": 10, "countIsConstant": True, "omitFromRequirements": True}, True),
+    ({"count": 1, "countIsConstant": True, "itemHash": 999}, False),
+])
+def test_variable_and_omitted_requirements(extra, resolved):
+    db = sqlite3.connect(":memory:")
+    db.deserialize(manifest())
+    db.execute("""UPDATE DestinyMaterialRequirementSetDefinition
+                  SET json=json_insert(json,'$.materials[#]',json(?))""",
+               (json.dumps({"itemHash": 3159615086, **extra}),))
+    prepare(db)
+    row, = UpgradeCostQuery.parse({"itemHash": WEAPON, "operation": "insertion",
+                                  "inventory": [{"itemHash": 3159615086, "quantity": 500}]}).execute(db)["rows"]
+    assert row["fullyResolved"] == resolved
+    assert row["hasRequiredMaterials"] is (True if resolved else None)
+    db.close()
