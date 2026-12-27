@@ -31,25 +31,36 @@ SQL
 
 ## Connect to Banshee
 
-The Vault Function App hosts a native, stateless Streamable HTTP server at `https://<function-host>/api/banshee/mcp`. The official Python MCP SDK handles the protocol. The worker calls `WeaponQuery.parse` and the in-process manifest cache directly. There is no gateway, downstream HTTP request, tool for arbitrary SQL, or requirement for a Bungie user session.
+The Vault Function App hosts a native, stateless Streamable HTTP server at `https://<function-host>/api/banshee/mcp`. The official Python MCP SDK handles the protocol. The worker calls `WeaponQuery.parse` and the in-process manifest cache directly. There is no APIM hop or separate catalog API. The worker can contact Entra for signing keys, Azure Storage for throttling and Blob data, and Bungie for manifest refresh. Neither tool accepts SQL or requires a Bungie user session.
 
-Deploy together with the [Entra configuration](https://github.com/rbarrimond/azure-infra/pull/1). The server and discovery routes return 404 until configured. Use the default Azure hostname reported by Terraform. Register the OAuth client with the appropriate callbacks, grant the Banshee delegated permission, and enable OAuth in the connector. Never enter a Function key or storage credential in a client.
+Use the [Terraform configuration](https://github.com/rbarrimond/azure-infra/blob/main/banshee.tf) and [Entra module](https://github.com/rbarrimond/azure-infra/blob/main/modules/banshee/main.tf). Set `banshee_access` to the approved user object IDs and OAuth client application IDs. A null value disables provisioning. Read `terraform output -json banshee` in the configured environment for `url`, `metadata`, `audience`, `authority` and `scope`.
+
+| Setting | Meaning |
+| --- | --- |
+| `WEBSITE_HOSTNAME` | Platform-supplied default `*.azurewebsites.net` hostname. Use this host even when Vault has a custom domain. |
+| `BANSHEE_TENANT_ID` and `BANSHEE_AUDIENCE` | Tenant UUID and resource application's client ID, respectively. |
+| `BANSHEE_SCOPE` | Full delegated scope `api://<tenant>/banshee-<suffix>/weapons.read`. The token's `scp` must include `weapons.read`. |
+| `BANSHEE_USERS` and `BANSHEE_CLIENTS` | Comma-separated UUIDs for allowed user objects and client applications. |
+| `BANSHEE_LIMIT_TABLE` and `AZURE_STORAGE_CONNECTION_STRING` | Existing storage account and its `BansheeLimits` table. The worker also uses `BUNGIE_API_KEY` to retrieve manifest metadata. |
+
+Register the connector's redirect URI on the OAuth client and grant the delegated permission. Configure OAuth with the output URL and scope. Entra must recognize **both** the full HTTPS resource URL (including `/api/banshee/mcp`) sent by ChatGPT and the `api://` identifier used for the permission. Omitting the HTTPS identifier can cause `invalid_target`. Keep the Azure Function key, storage connection string and Bungie credentials out of the connector.
 
 The Functions host has an empty HTTP route prefix to serve discovery at the origin root. Every legacy route explicitly includes its original `api/` prefix. Only the worker authenticates the MCP route. The host's anonymous trigger setting lets a client receive the bearer challenge before login. Credentials are checked on every request, including initialization and tool listing. The worker strips authorization headers before calling the SDK.
 
 - Public discovery is available at `/.well-known/oauth-protected-resource/api/banshee/mcp` and the root fallback `/.well-known/oauth-protected-resource`.
+- Missing or invalid access settings, including a missing table name, disable both metadata and MCP routes with 404. On the MCP route an unexpected Host returns 421 and a disallowed Origin returns 403. A missing storage connection can still allow discovery but prevents rate control.
 - A missing or invalid token returns 401. The challenge points to the path-specific discovery document. The worker checks RS256 against the configured tenant's Entra signing keys, issuer, audience, v2 token lifetime and tenant. It requires the delegated `weapons.read` scope, a permitted client (`azp`) and user (`oid`). Insufficient access returns 403.
-- Use POST with JSON and accept both JSON and event streams. Responses use JSON. There is no persistent SSE session. Authenticated GET and DELETE return 405. Requests are limited to 64 KiB. Browser origins must match the server origin. Native clients may omit Origin.
-- Each authorized user can make 60 POSTs per UTC minute across workers. An Azure Table in the existing storage account keeps the current minute and count per user object ID. Conditional updates protect concurrent requests. A full window or repeated contention returns 429 with Retry-After. An unavailable counter store returns 503. No client IP headers are trusted.
+- Use POST with JSON and accept both JSON and event streams. Responses use JSON. There is no persistent SSE session. Authenticated GET and DELETE return 405. POST bodies over 64 KiB return 413. Browser origins must match the server origin. Native clients may omit Origin.
+- Each authorized user can make 60 POSTs per UTC minute across workers. An Azure Table in the existing storage account keeps the current minute and count per user object ID. Conditional updates protect concurrent requests. A full window or repeated contention returns 429 with Retry-After. An unavailable counter store or signing-key connection failure returns 503. No client IP headers are trusted.
 
 ## Tool contract
 
 | Tool | Inputs |
 | --- | --- |
 | `searchBansheeWeapons` | Optional `name` substring, exact `type`, `damage`, `perk` and `perk2`. A second perk requires the first and must occupy a different socket. |
-| `getBansheeSockets` | Required integer `weaponHash` (1–4294967295). Optional zero-based `slot`, exact `plug` and `source` (initial, intrinsic, inline, random or reusable). |
+| `getBansheeSockets` | Required integer `weaponHash` (1–4294967295). Optional zero-based `slot` (0–65535), exact `plug` and `source` (initial, intrinsic, inline, random or reusable). |
 
-Both tools return `manifestVersion`, `rows` and `nextOffset`. Use `limit` (1–200, default 50) and `offset` (0–1000000, default 0). A null next offset ends the result. Restart pagination if the version changes. Socket responses include `weapon` and `weaponEffects`. Without a source or plug filter an empty socket has null option fields. Text filters follow SQLite's ASCII case folding. Invalid filters, missing weapons and catalog failures surface as tool errors.
+Use the search result’s `weapon_hash` as the socket tool’s `weaponHash`. Text filters take 1–128 characters. Both tools return `manifestVersion`, `rows` and `nextOffset`. Use `limit` (1–200, default 50) and `offset` (0–1000000, default 0). A null next offset ends the result. Restart pagination if the version changes. Socket responses include `weapon` and `weaponEffects`. Without a source or plug filter an empty socket has null option fields. Text filters follow SQLite's ASCII case folding. Invalid filters, missing weapons and catalog failures surface as tool errors.
 
 ## Validation and rollback
 

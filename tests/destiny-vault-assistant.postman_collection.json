@@ -1,7 +1,7 @@
 {
   "info": {
     "name": "Destiny Vault Assistant API",
-    "description": "Postman collection for exercising the Azure Functions API exposed by `function_app.py`.\n\nDefaults target the Azure-hosted instance provisioned by `azure-infra` at `https://therobvault.azure.barrimond.net/api`. A `localBaseUrl` variable is included for local runs. Set `functionKey`, `accessToken`, `membershipId`, and `oauthCode` in the collection variables as needed to exercise the protected flows.",
+    "description": "Postman collection for exercising the Azure Functions API exposed by `function_app.py`.\n\nDefaults target the Azure-hosted instance provisioned by `azure-infra` at `https://therobvault.azure.barrimond.net/api`. A `localBaseUrl` variable is included for local runs. Supply `functionKey`, `membershipId` and `oauthCode` as needed using private values. Keep credentials out of exports. For `dimBackup` supply a JSON string literal including the outer quotes.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "auth": {
@@ -46,10 +46,6 @@
       "value": ""
     },
     {
-      "key": "accessToken",
-      "value": ""
-    },
-    {
       "key": "membershipId",
       "value": ""
     },
@@ -71,7 +67,7 @@
     },
     {
       "key": "dimBackup",
-      "value": "{\"version\":\"1.0\",\"source\":\"postman\",\"items\":[]}"
+      "value": "\"{\\\"version\\\":\\\"1.0\\\",\\\"source\\\":\\\"postman\\\",\\\"items\\\":[]}\""
     }
   ],
   "item": [
@@ -144,23 +140,8 @@
               "type": "noauth"
             },
             "method": "POST",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
-              }
-            ],
-            "body": {
-              "mode": "raw",
-              "raw": "{\n  \"access_token\": \"{{accessToken}}\"\n}",
-              "options": {
-                "raw": {
-                  "language": "json"
-                }
-              }
-            },
             "url": "{{baseUrl}}/assistant/init",
-            "description": "Anonymous bootstrap endpoint that initializes the assistant session after OAuth succeeds."
+            "description": "Uses the stored Bungie session. The handler ignores the request body."
           },
           "event": [
             {
@@ -169,7 +150,7 @@
                 "type": "text/javascript",
                 "exec": [
                   "pm.test('assistant init endpoint is reachable', function () {",
-                  "    pm.expect([200, 400, 500]).to.include(pm.response.code);",
+                  "    pm.expect([200, 404, 500]).to.include(pm.response.code);",
                   "});"
                 ]
               }
@@ -232,7 +213,6 @@
                   "});",
                   "if (pm.response.code === 200) {",
                   "    const data = pm.response.json();",
-                  "    if (data.access_token) pm.collectionVariables.set('accessToken', data.access_token);",
                   "    if (data.membership_id) pm.collectionVariables.set('membershipId', data.membership_id);",
                   "    if (data.membershipId) pm.collectionVariables.set('membershipId', data.membershipId);",
                   "}"
@@ -252,7 +232,7 @@
               }
             ],
             "url": "{{baseUrl}}/token/refresh",
-            "description": "Refreshes the Bungie access token using the stored refresh token."
+            "description": "Currently returns 403 because the session projection omits the refresh token."
           },
           "event": [
             {
@@ -283,7 +263,7 @@
                 "value": "application/json"
               }
             ],
-            "url": "{{baseUrl}}/vault?limit=25&offset=0&compress=false&forceRefresh=false",
+            "url": "{{baseUrl}}/vault?limit=25&offset=0&compress=false",
             "description": "Fetches raw vault inventory with pagination options."
           }
         },
@@ -298,7 +278,7 @@
               }
             ],
             "url": "{{baseUrl}}/vault/decoded?includePerks=true&limit=25&offset=0&compress=false&forceRefresh=false",
-            "description": "Fetches the decoded vault inventory with perks included."
+            "description": "Requests perks. A cached decode retains the previous perk selection."
           }
         },
         {
@@ -326,7 +306,7 @@
               }
             ],
             "url": "{{baseUrl}}/characters/decoded?includePerks=true&limit=20&offset=0&compress=false&forceRefresh=false",
-            "description": "Returns decoded character equipment with optional perks and refresh controls."
+            "description": "A cached response can return the complete decoded character list without reapplying pagination."
           }
         }
       ]
@@ -442,7 +422,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"intent\": \"list_items_by_stat\",\n  \"filters\": {\n    \"statThreshold\": {\n      \"gte\": 65,\n      \"stat\": \"Discipline\"\n    },\n    \"type\": \"armor\",\n    \"location\": [\"vault\"],\n    \"classType\": \"Warlock\"\n  },\n  \"output\": {\n    \"includePerks\": true,\n    \"includeStats\": true,\n    \"includeInstanceData\": true\n  },\n  \"sort\": {\n    \"field\": \"statValue\",\n    \"direction\": \"desc\"\n  },\n  \"limit\": 25\n}",
+              "raw": "{\n  \"intent\": \"list_items_by_stat\",\n  \"filters\": {\n    \"statThreshold\": {\n      \"gte\": 20,\n      \"stat\": \"Health\"\n    },\n    \"location\": [\n      \"vault\"\n    ]\n  },\n  \"output\": {\n    \"includePerks\": false,\n    \"includeStats\": true,\n    \"includeInstanceData\": true\n  },\n  \"sort\": {\n    \"field\": \"statValue\",\n    \"direction\": \"desc\"\n  },\n  \"limit\": 25\n}",
               "options": {
                 "raw": {
                   "language": "json"
@@ -450,7 +430,7 @@
               }
             },
             "url": "{{baseUrl}}/query",
-            "description": "Example Vault Sentinel query lifted from `tests/sample_queries.json`."
+            "description": "Example from `tests/sample_queries.json`. The deployment package currently omits the SQL prompt."
           },
           "event": [
             {

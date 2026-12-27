@@ -1,4 +1,4 @@
-# Copilot Constitution — Workout Intelligence Agent
+# Copilot Constitution — Vault Sentinel and Banshee
 
 This document governs how Copilot must behave when analyzing or modifying code in this repository.
 
@@ -17,6 +17,19 @@ When in conflict, prefer architectural discipline.
 
 Documentation > Assumption  
 Explicit reference > Inference  
+
+---
+
+### Constitutional sweep
+
+When asked for a **constitutional sweep**, perform the following review on the requested revision. Report the starting commit, discrepancies, corrections, checks run and remaining risks.
+
+1. Read this constitution, `docs/`, `README.md` and `CHANGELOG.md`. Separate intended contracts from observed behavior. Record conflicts explicitly. Preserve product decisions and flag any runtime change that requires separate work.
+2. Trace methods, paths, auth levels, inputs, response shapes and errors from `function_app.py`, `host.json` and `VaultSentinelPlatform/api/`. Compare active Vault operations with `static/openapi.yaml`. Check the retired static route separately. Compare Banshee discovery, authorization, tool schemas, limits and paging with `docs/banshee.md` and the SDK tests.
+3. Trace Bungie session and inventory refresh, Blob naming and versioning, SQL persistence and manifest queries. Compare `admin/schema.sql` with `VaultSentinelPlatform/models.py`. Compare the Postman collection and sample queries in `tests/` with the OpenAPI operations. Check each SQL prompt example against `VaultSentinelDBAgent.validate_query`, `_validate_sql` and actual columns. Distinguish owned items from possible rolls.
+4. Compare dependency files, local settings, Terraform inputs and outputs, branch triggers, deploy package contents and runtime file reads. Verify any referenced paths exist. Treat hosted authorization pages separately from the Git copy of the API spec.
+5. Correct stale documentation and examples within scope. Check package and API versions independently under Section III. Record known gaps and avoid implying that a documented fix has shipped. Do not change runtime behavior, credentials, infrastructure or publishing workflows as part of a documentation-only sweep.
+6. Run the tests and checks in Section XII. Validate local links, parse the OpenAPI document, resolve internal references and check the diff. Report any unavailable integration checks separately from passing unit tests.
 
 ---
 
@@ -156,7 +169,7 @@ Signal > Silence
 - Do not swallow exceptions.
 - Do not replace exceptions without preserving their cause.
 - Do not leak low-level infrastructure exceptions into domain or API layers.
-- If a new error category is required, propose extending the existing exception hierarchy in `TrainingAnalyticsPlatform/platform/exceptions.py` rather than inventing ad-hoc exception classes.
+- If a new error category is required, propose extending the existing exception hierarchy in `VaultSentinelPlatform/exceptions.py` rather than inventing ad-hoc exception classes.
 - New exceptions must represent meaningful semantic categories, not hyper-specific runtime circumstances. Leverage exception attributes for contextual details rather than proliferating classes.
 - Avoid exception proliferation. Do not create overly granular classes such as `ValueErrorBecauseTheBigEndianMathExecutedAfterFourPM`.
 
@@ -233,11 +246,10 @@ Exception logging rules:
 
 - Do not replace low-level exceptions with context-free messages.
 
-Implementation alignment requirements:
+Implementation alignment requirements
 
-- Follow structured logging conventions defined in `TrainingAnalyticsPlatform/platform/logging_setup.py`.
-- Follow correlation and monitoring expectations defined in `docs/devops/MONITORING.md`.
-- Do not introduce ad-hoc logging formats that conflict with established JSON output conventions.
+- Check the Python root logger in `function_app.py`, endpoint error translation in `VaultSentinelPlatform/api/http_utils.py` and host filtering and sampling in `host.json`.
+- Preserve the Azure Functions logging pipeline. Never log bearer tokens, OAuth codes, Function keys, session payloads or connection strings.
 
 Observability > Noise  
 Correlation > Convenience  
@@ -249,135 +261,26 @@ Causality > Cosmetic messaging
 
 This application depends on infrastructure provisioned by the **azure-infra** repository.
 
-### Infrastructure Stack
+### Infrastructure ownership
 
-```
-Azure Infrastructure (azure-infra - Terraform)
-  ↓ provisions ↓
-  - Shared `module.core` resources: Resource Group, Key Vault, DNS zone,
-    Application Insights, Log Analytics, App Service Plan (`B2`), SQL Server,
-    and Azure OpenAI / Cognitive account
-  - App-specific `module.the_rob_vault` resources from `main.tf`:
-    - Linux Function App: `lfa-therobvault-<environment>-<suffix>`
-    - Azure SQL Database: `db-therobvault-<environment>-<suffix>`
-    - Storage Account for vault data and backups
-    - Key Vault secrets for `BUNGIE_CLIENT_ID`, `BUNGIE_CLIENT_SECRET`,
-      `BUNGIE_REDIRECT_URI`, `BUNGIE_API_KEY`, and storage connection settings
-    - DNS + TLS binding for `therobvault.azure.barrimond.net`
-  ↓
-The Rob Vault App (this repo - Python Azure Functions)
-  ↓ deploys onto ↓
-  - Uses the shared core infrastructure plus the dedicated `the_rob_vault` module
-  - Retrieves Bungie and database secrets from Key Vault via Managed Identity
-  - Emits telemetry to the shared Application Insights instance
-  - Is deployed by GitHub Actions onto the `the_rob_vault` Function App
-```
+- [Core](https://github.com/rbarrimond/azure-infra/tree/main/modules/core) provides the shared plan, resource group, Key Vault, DNS, monitoring, SQL server and Cognitive Services account.
+- [The Vault module](https://github.com/rbarrimond/azure-infra/tree/main/modules/the_rob_vault) owns the Linux Function App, storage, SQL database, custom hostname, TLS, app settings and Banshee rate table. Managed identity resolves the Key Vault references. SQL client authentication is configured separately.
+- [Banshee](https://github.com/rbarrimond/azure-infra/blob/main/banshee.tf) is opt-in through `banshee_access`. Verify the Entra application, allowed users and clients, exposed scope and HTTPS resource against [the connection guide](../docs/banshee.md). The native MCP endpoint uses the default Azure host without APIM.
 
-### When Adding Features Requiring Infrastructure Changes
-
-If your feature addition needs new infrastructure:
-
-1. **New secrets or configuration**: update root `azure-infra/main.tf` to pass the value into `module "the_rob_vault"`, then add the corresponding `azurerm_key_vault_secret` and Function App setting in `modules/the_rob_vault/main.tf`
-2. **New Bungie or external API integrations**: store credentials in Key Vault first and surface them through the `azurerm_linux_function_app.the_rob_vault` `app_settings`
-3. **Scaling changes**: `azure-infra` manages the shared App Service Plan SKU in `module.core` and the app continues to run on that plan
-4. **Database or blob-content changes**: this repo owns the SQL schema and stored payload semantics; Terraform only changes when Azure resources or platform settings must change
-
-### Practical Workflow for Feature with Infrastructure Dependency
-
-**Example: Add a new Vault Sentinel secret or platform setting**
-
-```
-1. Design phase (this repo)
-   - Create feature branch: git checkout -b add/vault-platform-setting
-   - Identify the new environment variable or secret required by the app
-   - Confirm whether it belongs in Key Vault, Function App settings, or both
-
-2. Coordinate with azure-infra
-   - Update `azure-infra/main.tf` to wire the value into `module "the_rob_vault"`
-   - Add the Key Vault secret and `app_settings` entry in `modules/the_rob_vault/main.tf`
-   - Run `terraform plan -var-file=environments/prod.tfvars` and review the change before applying
-
-3. Implement app changes (this repo)
-   - Update `function_app.py`, `vault_assistant.py`, or related modules to consume the new setting
-   - Add or update tests under `tests/`
-   - Update documentation if the runtime contract changes
-
-4. Local validation
-   - pytest tests/ -v  # Must pass
-   - func host start --with-azurite  # Local testing
-
-5. Deployment
-   - Push to main after the infra change is available
-   - GitHub Actions runs tests → deploys to the `the_rob_vault` Function App
-   - The app reads the new secret from Key Vault via Managed Identity
-```
-
-**Important**: Do not assume infrastructure is already in place. If a feature depends on a new secret, host setting, DNS change, or Azure resource, coordinate with `azure-infra` first and verify the `the_rob_vault` module has been updated.
+For new platform settings, coordinate the root Terraform configuration and affected modules before depending on them here. Keep secrets out of Git. Review the plan for the target environment. This repository owns the SQL schema, persisted payload semantics and application tests.
 
 ---
 
 ## XII. Developer Workflows
 
-### Local Development Setup
+Follow [local setup](../README.md#run-locally). Test from the repository root in the development environment. The package supports Python 3.11 and later. Match the workflow's Python 3.13 for deployment checks.
 
-```bash
-# One-time setup
-cd the-rob-vault-app
-python --version  # Verify Python 3.11
-python -m venv venv
-source venv/bin/activate
-pip install -e ".[dev]"  # Install production + development dependencies
+```sh
+python -m pytest tests -v --cov=VaultSentinelPlatform --cov-report=term-missing
+git diff --check
 ```
 
-### Daily Workflow
-
-```bash
-# Terminal 1: Start local Azure Functions + Azurite
-func host start --with-azurite
-# Function App listening on http://localhost:7071
-# Azurite Table Storage on http://localhost:10002
-
-# Terminal 2: Run tests (continuous or on-demand)
-pytest tests/ -v
-# OR with coverage
-pytest --cov=TrainingAnalyticsPlatform --cov-report=html
-
-# Terminal 3: Call endpoints for manual testing
-curl http://localhost:7071/api/health
-
-# Edit code → tests re-run or manually trigger pytest → repeat
-```
-
-### Before Pushing to Production
-
-```bash
-# Full coverage analysis (to ensure no regressions)
-pytest --cov=TrainingAnalyticsPlatform --cov-report=html
-# Open htmlcov/index.html and verify coverage hasn't decreased
-
-# Run linter/type checker if configured
-# (check pyproject.toml for pylint, mypy, ruff configuration)
-
-# Verify documentation is coherent with code changes
-# (see Section I: Documentation Is Sovereign)
-
-# git push origin main → GitHub Actions
-# ✅ GitHub Actions runs full test suite → deploys to production Function App
-```
-
-### Debugging Production Issues
-
-```bash
-# Shared Application Insights from `module.core`
-az monitor app-insights events show \
-  --resource-group "rg-core-<environment>-<suffix>" \
-  --app "appi-core-<environment>-<suffix>"
-
-# App-specific Function App from `module.the_rob_vault`
-az functionapp log tail \
-  --name "lfa-therobvault-<environment>-<suffix>" \
-  --resource-group "rg-core-<environment>-<suffix>"
-
-# Or query via Azure Portal:
-# https://portal.azure.com → Application Insights → Search → custom log queries
-```
+- Compare coverage with the starting revision. For Banshee catalog changes, run `python -m admin.check_banshee "$manifest"` when the English SQLite manifest is available. Distinguish that check from the in-memory test fixtures.
+- Review `pyproject.toml` for applicable static analysis settings. Pylint options are present. The workflow does not install or run Pylint.
+- Check [the Functions workflow](workflows/deploy-function-app.yml) and `.funcignore` before adding runtime assets. A push to `master` or manual dispatch runs tests and then deploys the curated package. Pull requests alone do not run this workflow.
+- Preserve the existing Bungie authorization and legal pages. There is no automatic static site upload. Keep the Vault HTTP spec in Git and Banshee's native MCP contract in `docs/banshee.md`.

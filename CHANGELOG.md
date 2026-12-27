@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Added Banshee weapon search and socket inspection through native Streamable HTTP MCP on the Vault Function App. Delegated Entra authorization and shared per-user throttling run in the worker. SQLite catalog objects are temporary. The host now declares the existing Vault `/api` paths explicitly so discovery can run at the origin root.
+- Retired automatic static site uploads. Existing Bungie authorization and legal pages remain in place.
+- Updated the Git OpenAPI contract to **3.0.0**. Clients generated against v2 must handle arrays for raw and decoded vault results and decoded characters, and a character-ID map for raw characters. Corrected callback, initialization, health, paging and query documentation. The HTTP handlers and Python package version are unchanged by these documentation corrections.
+- Reconciled the assistant, SQL and Postman examples with the handlers and schema. Postman no longer saves an unused access token. Documented the query prompt packaging, artifact persistence, token refresh and cache limitations. Added a repeatable constitutional sweep to the Copilot instructions.
+
 ## 0.3.0 - 2026-04-04
 
 ### Added in 0.3.0
