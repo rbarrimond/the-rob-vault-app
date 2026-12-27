@@ -14,7 +14,7 @@ from VaultSentinelPlatform.config import (
     STORAGE_CONNECTION_STRING,
 )
 from VaultSentinelPlatform.exceptions import DependencyUnavailableError
-from .banshee import WeaponQuery
+from .banshee import CatalogQuery
 from .blob_store import ManifestBlobStore
 from .query_service import ManifestSQLiteQueryService
 
@@ -135,13 +135,13 @@ class ManifestCache:
             self._checked_at = time.monotonic()
             return True
 
-    def query_weapons(self, query: WeaponQuery) -> dict:
+    def query_catalog(self, query: CatalogQuery) -> dict:
         """Bind the response and its version under the same refresh lock."""
         with self._lock:
             if self._query_service is None or time.monotonic() - self._checked_at >= 300:
                 if not self.ensure_manifest():
                     raise DependencyUnavailableError("Could not verify the current manifest.")
-            result = self._get_query_service().query_weapons(query)
+            result = self._get_query_service().query_catalog(query)
             return {"manifestVersion": self.version, **result}
 
     def _get_query_service(self) -> ManifestSQLiteQueryService:

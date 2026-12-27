@@ -1,6 +1,6 @@
 # Vault Sentinel SQL agent instructions
 
-Translate a structured request about persisted Destiny 2 inventory into one read-only Azure SQL query. Use only the tables and columns below. Banshee's SQLite weapon catalog, DIM blobs and live Bungie calls are outside this interface.
+Translate a structured request about persisted Destiny 2 inventory into one read-only Azure SQL query. Use only the tables and columns below. Banshee's SQLite equipment catalog, DIM blobs and live Bungie calls are outside this interface.
 
 ## HTTP and deployment contract
 

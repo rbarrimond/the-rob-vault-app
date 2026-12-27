@@ -1,4 +1,4 @@
-# Banshee weapon catalog
+# Banshee weapon and armor catalog
 
 The portable [SQL layer](../VaultSentinelPlatform/manifest/banshee.sql) reads the English mobile manifest in SQLite. The Azure Functions adapter uses the existing per-worker manifest connection. The first Banshee request creates indexed TEMP tables and views under the service lock. Later requests reuse them. After five minutes the next request checks the current Bungie version. A changed version gets a fresh connection and fresh TEMP objects. A failed version check returns a dependency error. The first request after a change pays the build cost. Ensure the returned manifestVersion stays constant across pages.
 
@@ -23,15 +23,18 @@ SQL
 ```
 
 - `banshee_weapon` contains every inventory definition with itemType 3. Hashes use unsigned 32-bit values. Separate releases can share a name.
-- `banshee_socket` keys each position by weapon, block and zero-based slot. `banshee_socket_category` maps entry slots to UI groupings. Initial and intrinsic sockets have independent index spaces.
+- `banshee_socket` keys each position by unsigned `item_hash`, block and zero-based slot. `banshee_socket_category` maps entry slots to UI groupings. Initial and intrinsic sockets have independent index spaces.
 - `banshee_source` preserves initial, intrinsic, inline, random and reusable evidence. `banshee_pool` stores shared set contents once. A null can_roll means the source supplied no flag.
 - `banshee_option` joins plugs and checks the type whitelist using both category hash and identifier. Keep placeholders and redacted rows visible for diagnostics.
 - `banshee_roll` indexes distinct non-dummy, whitelisted random candidates explicitly marked currentlyCanRoll. This checks a possible combination across distinct slots. It cannot establish acquisition, ownership, crafting requirements, enhanced variants or every runtime restriction.
-- `banshee_item_perk` links weapon or plug items to ordered sandbox effects, including visibility and unresolved IDs. A named perk search uses the plug display name. Plug IDs and sandbox effect IDs belong to separate namespaces.
+- `banshee_item_perk` links weapon, armor or plug items to ordered sandbox effects, including visibility and unresolved IDs. A named perk search uses the plug display name. Plug IDs and sandbox effect IDs belong to separate namespaces.
+
+- `banshee_armor` contains itemType 2. `banshee_equipment` unifies the two catalogs. Use `item_hash` in the shared socket, category, source and option relations. Weapon searches and `banshee_roll` still use `weapon_hash`.
+- `banshee_membership` and `banshee_bonus` link equipment sets to their piece thresholds and sandbox effects. A missing perk description does not erase the threshold.
 
 ## Connect to Banshee
 
-The Vault Function App hosts a native, stateless Streamable HTTP server at `https://<function-host>/api/banshee/mcp`. The official Python MCP SDK handles the protocol. The worker calls `WeaponQuery.parse` and the in-process manifest cache directly. There is no APIM hop or separate catalog API. The worker can contact Entra for signing keys, Azure Storage for throttling and Blob data, and Bungie for manifest refresh. Neither tool accepts SQL or requires a Bungie user session.
+The Vault Function App hosts a native, stateless Streamable HTTP server at `https://<function-host>/api/banshee/mcp`. The official Python MCP SDK handles the protocol. The worker calls `CatalogQuery.parse` and the in-process manifest cache directly. There is no APIM hop or separate catalog API. The worker can contact Entra for signing keys, Azure Storage for throttling and Blob data, and Bungie for manifest refresh. No tool accepts SQL or requires a Bungie user session.
 
 Use the [Terraform configuration](https://github.com/rbarrimond/azure-infra/blob/main/banshee.tf) and [Entra module](https://github.com/rbarrimond/azure-infra/blob/main/modules/banshee/main.tf). Set `banshee_access` to the approved user object IDs and OAuth client application IDs. A null value disables provisioning. Read `terraform output -json banshee` in the configured environment for `url`, `metadata`, `audience`, `authority` and `scope`.
 
@@ -39,7 +42,7 @@ Use the [Terraform configuration](https://github.com/rbarrimond/azure-infra/blob
 | --- | --- |
 | `WEBSITE_HOSTNAME` | Platform-supplied default `*.azurewebsites.net` hostname. Use this host even when Vault has a custom domain. |
 | `BANSHEE_TENANT_ID` and `BANSHEE_AUDIENCE` | Tenant UUID and resource application's client ID, respectively. |
-| `BANSHEE_SCOPE` | Full delegated scope `api://<tenant>/banshee-<suffix>/weapons.read`. The token's `scp` must include `weapons.read`. |
+| `BANSHEE_SCOPE` | Full delegated scope `api://<tenant>/banshee-<suffix>/manifest.read`. The token's `scp` must include `manifest.read`. |
 | `BANSHEE_USERS` and `BANSHEE_CLIENTS` | Comma-separated UUIDs for allowed user objects and client applications. |
 | `BANSHEE_LIMIT_TABLE` and `AZURE_STORAGE_CONNECTION_STRING` | Existing storage account and its `BansheeLimits` table. The worker also uses `BUNGIE_API_KEY` to retrieve manifest metadata. |
 
@@ -49,7 +52,7 @@ The Functions host has an empty HTTP route prefix to serve discovery at the orig
 
 - Public discovery is available at `/.well-known/oauth-protected-resource/api/banshee/mcp` and the root fallback `/.well-known/oauth-protected-resource`.
 - Missing or invalid access settings, including a missing table name, disable both metadata and MCP routes with 404. On the MCP route an unexpected Host returns 421 and a disallowed Origin returns 403. A missing storage connection can still allow discovery but prevents rate control.
-- A missing or invalid token returns 401. The challenge points to the path-specific discovery document. The worker checks RS256 against the configured tenant's Entra signing keys, issuer, audience, v2 token lifetime and tenant. It requires the delegated `weapons.read` scope, a permitted client (`azp`) and user (`oid`). Insufficient access returns 403.
+- A missing or invalid token returns 401. The challenge points to the path-specific discovery document. The worker checks RS256 against the configured tenant's Entra signing keys, issuer, audience, v2 token lifetime and tenant. It requires the delegated `manifest.read` scope, a permitted client (`azp`) and user (`oid`). Insufficient access returns 403.
 - Use POST with JSON and accept both JSON and event streams. Responses use JSON. There is no persistent SSE session. Authenticated GET and DELETE return 405. POST bodies over 64 KiB return 413. Browser origins must match the server origin. Native clients may omit Origin.
 - Each authorized user can make 60 POSTs per UTC minute across workers. An Azure Table in the existing storage account keeps the current minute and count per user object ID. Conditional updates protect concurrent requests. A full window or repeated contention returns 429 with Retry-After. An unavailable counter store or signing-key connection failure returns 503. No client IP headers are trusted.
 
@@ -59,11 +62,17 @@ The Functions host has an empty HTTP route prefix to serve discovery at the orig
 | --- | --- |
 | `searchBansheeWeapons` | Optional `name` substring, exact `type`, `damage`, `perk` and `perk2`. A second perk requires the first and must occupy a different socket. |
 | `getBansheeSockets` | Required integer `weaponHash` (1–4294967295). Optional zero-based `slot` (0–65535), exact `plug` and `source` (initial, intrinsic, inline, random or reusable). |
+| `searchBansheeArmor` | Optional `name` substring and exact `className`, `slotName` (e.g. Gauntlets), `tier`, `setName`, `archetype` (rollable random option). |
+| `getBansheeArmorSockets` | Pass `armor_hash` as integer `armorHash`. Same optional filters as weapon sockets. Both socket tools also accept an exact plug category identifier via `category`. |
 
-Use the search result’s `weapon_hash` as the socket tool’s `weaponHash`. Text filters take 1–128 characters. Both tools return `manifestVersion`, `rows` and `nextOffset`. Use `limit` (1–200, default 50) and `offset` (0–1000000, default 0). A null next offset ends the result. Restart pagination if the version changes. Socket responses include `weapon` and `weaponEffects`. Without a source or plug filter an empty socket has null option fields. Text filters follow SQLite's ASCII case folding. Invalid filters, missing weapons and catalog failures surface as tool errors.
+For example, search for `{"setName":"Thriving Survivor","slotName":"Gauntlets"}` and inspect one result with `plug` set to `Firepower`. Check the energy cost, insertion and enablement rules, source and category check. A category match alone cannot establish in-game eligibility. Look at initial plugs as well as intrinsic sockets for exotic effects.
+
+Armor detail includes `armor`, `armorEffects`, definition-level `investmentStats` and `setBonuses`. Filter by `armor_archetypes` for primary and secondary stat descriptions, `armor_stats` for per-plug stat values, or `core.gear_systems.armor_tiering.plugs.tuning.mods` for tuning options. Conditional stats, random alternatives and duplicates across sources must not be summed into an owned roll. These definitions do not establish roll probabilities or feasible cross-socket combinations.
+
+Use the search result’s `weapon_hash` as the socket tool’s `weaponHash`. Text filters take 1–128 characters. All tools return `manifestVersion`, `rows` and `nextOffset`. Use `limit` (1–200, default 50) and `offset` (0–1000000, default 0). A null next offset ends the result. Restart pagination if the version changes. Weapon socket responses include `weapon` and `weaponEffects`. Without a source or plug filter an empty socket has null option fields. Text filters follow SQLite's ASCII case folding. Invalid filters, missing definitions and catalog failures surface as tool errors.
 
 ## Validation and rollback
 
-Run `python -m pytest tests` and `python -m admin.check_banshee "$manifest"`. The SDK client test exercises initialization, tool listing and both tools against SQLite in process using local signing keys. The manifest check independently expands the input JSON and checks every source row, position and perk reference.
+Run `python -m pytest tests` and `python -m admin.check_banshee "$manifest"`. The SDK client test exercises initialization, tool listing and all four tools against SQLite in process using local signing keys. The manifest check independently expands the input JSON and checks every source row, position and perk reference.
 
-After deployment check OAuth and reconnect in the actual client. Verify the existing health check, Bungie callback, key-protected Vault APIs and timer separately. Check cold initialization time and peak memory during a manifest refresh. To roll back, disable the connector and restore the previous Function App package including its matching host.json. Retain the identity until the rollback is verified.
+After deployment check OAuth and reconnect in the actual client. Verify the existing health check, Bungie callback, key-protected Vault APIs and timer separately. Check cold initialization time and peak memory during a manifest refresh. To roll back, disable the connector and restore the previous Function App package including its matching host.json. Restore the matching worker scope and client grant as described in the infrastructure migration guide.

@@ -21,7 +21,7 @@ from VaultSentinelPlatform.exceptions import DependencyUnavailableError
 HOST = "test.azurewebsites.net"
 URL = f"https://{HOST}/api/banshee/mcp"
 TENANT, AUDIENCE, USER, CLIENT = [str(i) * 8 + "-1111-4111-8111-111111111111" for i in range(1, 5)]
-SCOPE = f"api://{TENANT}/banshee-test/weapons.read"
+SCOPE = f"api://{TENANT}/banshee-test/manifest.read"
 ISSUER = f"https://login.microsoftonline.com/{TENANT}/v2.0"
 KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
@@ -43,7 +43,7 @@ def setup(monkeypatch):
 def token(key=KEY, **overrides):
     now = int(time.time())
     claims = dict(iss=ISSUER, aud=AUDIENCE, iat=now, nbf=now, exp=now+600, tid=TENANT,
-                  ver="2.0", oid=USER, azp=CLIENT, scp="extra weapons.read")
+                  ver="2.0", oid=USER, azp=CLIENT, scp="extra manifest.read")
     return jwt.encode({**claims, **overrides}, key, algorithm="RS256", headers={"kid": "test"})
 
 
@@ -70,6 +70,12 @@ def test_discovery_and_challenge():
     assert SCOPE in res.headers["WWW-Authenticate"]
 
 
+def test_legacy_configuration_fails_closed(monkeypatch):
+    monkeypatch.setenv("BANSHEE_SCOPE", SCOPE.replace("manifest.read", "weapons.read"))
+    assert request().status_code == 404
+    assert function_app.banshee_metadata(None).status_code == 404
+
+
 @pytest.mark.parametrize("setting", [
     "BANSHEE_USERS", "BANSHEE_CLIENTS", "BANSHEE_AUDIENCE", "BANSHEE_TENANT_ID",
     "BANSHEE_SCOPE", "BANSHEE_LIMIT_TABLE", "WEBSITE_HOSTNAME",
@@ -83,7 +89,7 @@ def test_disabled_or_missing_configuration(monkeypatch, setting):
 @pytest.mark.parametrize("claims,status", [
     ({"iss": "https://invalid.test/"}, 401), ({"aud": "health"}, 401), ({"tid": USER}, 401),
     ({"aud": [AUDIENCE, "health"]}, 401), ({"ver": "1.0"}, 401), ({"exp": 1}, 401),
-    ({"nbf": 4102444800}, 401), ({"scp": "weapons.read.all"}, 403), ({"azp": USER}, 403),
+    ({"nbf": 4102444800}, 401), ({"scp": "weapons.read"}, 403), ({"scp": "manifest.read.all"}, 403), ({"azp": USER}, 403),
     ({"oid": CLIENT}, 403), ({"oid": None}, 403), ({"scp": None}, 403), ({"idtyp": "app"}, 403),
 ])
 def test_deny_ineligible_tokens(claims, status):
@@ -117,7 +123,8 @@ def test_protocol(signed_in):
     assert "tools" in result["capabilities"]
     assert request("notifications/initialized", bearer=signed_in).status_code == 202
     tools = json.loads(request(bearer=signed_in).get_body())["result"]["tools"]
-    assert {t["name"] for t in tools} == {"searchBansheeWeapons", "getBansheeSockets"}
+    assert {t["name"] for t in tools} == {"searchBansheeWeapons", "getBansheeSockets",
+                                           "searchBansheeArmor", "getBansheeArmorSockets"}
     assert all(t["annotations"]["readOnlyHint"] and not t["inputSchema"]["additionalProperties"] for t in tools)
     assert auth._take.call_count == 3
 
@@ -134,8 +141,9 @@ def test_tool_dispatch(signed_in, monkeypatch):
     assert call(signed_in, "searchBansheeWeapons", perk="Alpha", limit=1)["structuredContent"] == read.return_value
     assert read.call_args.args[0].params["fetch"] == 2
     assert call(signed_in, "getBansheeSockets", weaponHash=4294967295, slot=0)["isError"] is False
-    assert read.call_args.args[0].weapon_hash == 4294967295
-    for name, args in [("query", {}), ("getBansheeSockets", {}), ("getBansheeSockets", {"weaponHash": -1}),
+    assert read.call_args.args[0].item_hash == 4294967295
+    for name, args in [("query", {}), ("searchBansheeArmor", {"sql": "no"}),
+                       ("getBansheeArmorSockets", {"armorHash": 0}), ("getBansheeSockets", {}), ("getBansheeSockets", {"weaponHash": -1}),
                        ("searchBansheeWeapons", {"sql": "invalid"}), ("searchBansheeWeapons", {"code": "invalid"}),
                        ("searchBansheeWeapons", {"limit": 201}), ("searchBansheeWeapons", {"perk2": "Beta"})]:
         assert call(signed_in, name, **args)["isError"]
@@ -206,7 +214,11 @@ def test_sdk_client_round_trip(monkeypatch, signed_in):
             async with streamable_http_client(URL, http_client=client) as (rx, tx, _):
                 async with ClientSession(rx, tx) as session:
                     await session.initialize()
-                    assert len((await session.list_tools()).tools) == 2
+                    assert len((await session.list_tools()).tools) == 4
+                    armor = await session.call_tool("searchBansheeArmor", {"className": "Hunter"})
+                    key = armor.structuredContent["rows"][0]["armor_hash"]
+                    mods = await session.call_tool("getBansheeArmorSockets", {"armorHash": key, "plug": "Test Mod"})
+                    assert mods.structuredContent["rows"][0]["energy_cost"] == 3
                     found = await session.call_tool("searchBansheeWeapons", {"type": "Hand Cannon", "limit": 1})
                     assert not found.isError
                     key = found.structuredContent["rows"][0]["weapon_hash"]

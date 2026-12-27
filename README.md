@@ -5,7 +5,7 @@ One Python Azure Function App hosts two Destiny 2 interfaces. Choose the interfa
 | Question | Interface | Access |
 | --- | --- | --- |
 | Which items are in the vault or on a character? | [Vault Sentinel HTTP API](static/openapi.yaml) under `/api` | A stored Bungie session for personal inventory and a Function key for protected routes |
-| Which weapons can roll a given pair of perks? | [Banshee](docs/banshee.md) at `/api/banshee/mcp` | Native Streamable HTTP MCP with delegated Microsoft Entra OAuth and `weapons.read` |
+| Which weapons roll a perk pair, and which armor supports a mod or set bonus? | [Banshee](docs/banshee.md) at `/api/banshee/mcp` | Native Streamable HTTP MCP with delegated Microsoft Entra OAuth and `manifest.read` |
 
 Banshee uses the English Bungie manifest directly. It needs neither APIM nor a player's Bungie session. A possible roll says nothing about what a player owns. See the [assistant instructions](docs/vault-sentinel-instructions.md) for choosing tools, interpreting snapshots and evaluating gear.
 
