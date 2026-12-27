@@ -14,6 +14,7 @@ from VaultSentinelPlatform.manifest.cache import ManifestCache
 
 _LOG = logging.getLogger(__name__)
 _SERVER = Server("banshee")
+_WEAPON_SERVER = Server("banshee")
 _SEARCH = "searchBansheeWeapons"
 _SOCKETS = "getBansheeSockets"
 _ARMOR = "searchBansheeArmor"
@@ -90,10 +91,23 @@ async def call_tool(name, arguments):
         return _error("Equipment catalog request failed.")
 
 
-async def handle(req: func.HttpRequest, host: str) -> func.HttpResponse:
+# Separate servers keep the SDK tool caches isolated across concurrent callers.
+@_WEAPON_SERVER.list_tools()
+async def weapon_tools():
+    return [tool for tool in await list_tools() if tool.name in (_SEARCH, _SOCKETS)]
+
+
+@_WEAPON_SERVER.call_tool()
+async def call_weapon_tool(name, arguments):
+    if name not in (_SEARCH, _SOCKETS):
+        return _error("Tool unavailable with this scope.")
+    return await call_tool(name, arguments)
+
+
+async def handle(req: func.HttpRequest, host: str, *, allow_armor: bool) -> func.HttpResponse:
     # Functions has no persistent ASGI lifespan. Each invocation owns its task group.
     manager = StreamableHTTPSessionManager(
-        app=_SERVER, stateless=True, json_response=True, max_request_body_size=65536,
+        app=_SERVER if allow_armor else _WEAPON_SERVER, stateless=True, json_response=True, max_request_body_size=65536,
         security_settings=TransportSecuritySettings(
             allowed_hosts=[host, host + ":443"], allowed_origins=["https://" + host]),
     )
