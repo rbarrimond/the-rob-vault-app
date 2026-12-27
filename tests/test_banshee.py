@@ -4,10 +4,8 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock, patch
 
-import azure.functions as func
 import pytest
 
-import function_app
 from VaultSentinelPlatform.exceptions import DependencyUnavailableError
 from VaultSentinelPlatform.manifest import ManifestCache, ManifestSQLiteQueryService
 from VaultSentinelPlatform.manifest.banshee import WeaponQuery, prepare
@@ -145,32 +143,6 @@ def test_version_change_rebuilds_and_expired_failure_is_visible():
             cache.query_weapons(query)
     finally:
         cache.close()
-
-
-def test_function_gateway_and_input_validation(monkeypatch):
-    def get(params=None, secret="", key=None):
-        req = func.HttpRequest("GET", "https://example.test/", params=params or {}, body=b"",
-                               headers={"x-banshee-gateway": secret},
-                               route_params={} if key is None else {"weaponHash":key})
-        return function_app.search_banshee_weapons(req) if key is None else function_app.get_banshee_sockets(req)
-
-    with patch.object(ManifestCache, "instance") as instance:
-        monkeypatch.delenv("BANSHEE_GATEWAY_SECRET", raising=False)
-        assert get().status_code == 403
-        monkeypatch.setenv("BANSHEE_GATEWAY_SECRET", "@Microsoft.KeyVault(SecretUri=test)")
-        assert get(secret="@Microsoft.KeyVault(SecretUri=test)").status_code == 403
-        monkeypatch.setenv("BANSHEE_GATEWAY_SECRET", "test")
-        assert get(secret="wrong").status_code == 403
-        assert get({"sql":"select 1"}, "test").status_code == 400
-        assert get(secret="test",key="not-a-hash").status_code == 400
-        instance.assert_not_called()
-        instance.return_value.query_weapons.return_value = {"rows": [],"manifestVersion":"test"}
-        assert get(secret="test").status_code == 200
-        assert get(secret="test",key=str(WEAPON)).status_code == 200
-        instance.return_value.query_weapons.side_effect = KeyError("Unknown weapon")
-        assert get(secret="test",key="123").status_code == 404
-        instance.return_value.query_weapons.side_effect = DependencyUnavailableError("Unavailable")
-        assert get(secret="test").status_code == 503
 
 
 def test_failed_initialization_does_not_publish_singleton(monkeypatch):

@@ -68,7 +68,7 @@ class WeaponQuery:
     def parse(cls, args: Mapping[str, str], weapon: str | None = None) -> WeaponQuery:
         key = None if weapon is None else _number(weapon, 1, 0xFFFFFFFF, "weaponHash")
         fields = ("name", "type", "damage", "perk", "perk2") if key is None else ("slot", "source", "plug")
-        if set(args).difference(fields, {"limit", "offset", "code"}):
+        if set(args).difference(fields, {"limit", "offset"}):
             raise ValueError("Unknown query parameter.")
         params = {field: None for field in fields}
         for field in fields:
