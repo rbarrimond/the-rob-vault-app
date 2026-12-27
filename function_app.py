@@ -12,6 +12,7 @@ Exposes HTTP-triggered Azure Functions for:
 All endpoints return JSON or HTML responses suitable for web and API clients.
 """
 
+import hmac
 import json
 import logging
 import os
@@ -37,6 +38,8 @@ from VaultSentinelPlatform.api.http_utils import (
     parse_pagination_params,
 )
 from VaultSentinelPlatform.vault.assistant import VaultAssistant
+from VaultSentinelPlatform.manifest.banshee import WeaponQuery
+from VaultSentinelPlatform.manifest.cache import ManifestCache
 
 # NOTE: Logging bootstrap for Azure Functions
 # We intentionally configure root logging early so that:
@@ -439,6 +442,31 @@ def characters_decoded(req: func.HttpRequest) -> func.HttpResponse:
     except (RequestException, ValueError, RuntimeError, KeyError) as e:
         logging.error("[characters/decoded] Failed to decode character equipment: %s", e)
         return func.HttpResponse("Failed to decode character equipment.", status_code=500)
+
+
+def _banshee_response(req: func.HttpRequest, weapon: str | None = None) -> func.HttpResponse:
+    # A legacy host key alone must not authorize the new APIM-only operations.
+    secret = os.getenv("BANSHEE_GATEWAY_SECRET", "")
+    supplied = req.headers.get("x-banshee-gateway", "")
+    if (not secret or secret.startswith("@Microsoft.KeyVault")
+            or not hmac.compare_digest(supplied.encode(), secret.encode())):
+        return json_http_response({"error": "Banshee gateway required."}, status_code=403)
+    query = WeaponQuery.parse(req.params, weapon)
+    return json_http_response(ManifestCache.instance().query_weapons(query))
+
+
+@app.route(route="banshee/weapons", methods=["GET"], auth_level=func.AuthLevel.FUNCTION)
+@endpoint()
+def search_banshee_weapons(req: func.HttpRequest) -> func.HttpResponse:
+    """Search manifest weapons and compatible random perk combinations."""
+    return _banshee_response(req)
+
+
+@app.route(route="banshee/weapons/{weaponHash}/sockets", methods=["GET"], auth_level=func.AuthLevel.FUNCTION)
+@endpoint()
+def get_banshee_sockets(req: func.HttpRequest) -> func.HttpResponse:
+    """Return socket options with their sources, compatibility and sandbox effects."""
+    return _banshee_response(req, req.route_params["weaponHash"])
 
 
 @app.route(route="manifest/item", methods=["GET"], auth_level=func.AuthLevel.FUNCTION)

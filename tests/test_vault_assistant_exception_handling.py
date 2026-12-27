@@ -29,14 +29,15 @@ class _FakeItem:
 
 def _build_assistant() -> VaultAssistant:
     """Create a lightweight assistant instance for exception tests."""
-    return VaultAssistant(
-        api_key="test-key",
-        storage_conn_str="UseDevelopmentStorage=true",
-        table_name="sessions",
-        blob_container="vault",
-        api_base="https://example.test",
-        timeout=5,
-    )
+    with patch("VaultSentinelPlatform.vault.assistant.ManifestCache.instance"):
+        return VaultAssistant(
+            api_key="test-key",
+            storage_conn_str="UseDevelopmentStorage=true",
+            table_name="sessions",
+            blob_container="vault",
+            api_base="https://example.test",
+            timeout=5,
+        )
 
 
 def test_save_object_redacts_internal_error_details() -> None:

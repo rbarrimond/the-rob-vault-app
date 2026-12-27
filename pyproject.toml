@@ -49,3 +49,6 @@ py-modules = ["function_app"]
 [tool.setuptools.packages.find]
 include = ["VaultSentinelPlatform*"]
 exclude = ["tests*", "htmlcov*"]
+
+[tool.setuptools.package-data]
+"VaultSentinelPlatform.manifest" = ["banshee.sql"]

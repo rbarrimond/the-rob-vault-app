@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from typing import Optional
 
 from VaultSentinelPlatform.config import (
@@ -13,6 +14,7 @@ from VaultSentinelPlatform.config import (
     STORAGE_CONNECTION_STRING,
 )
 from VaultSentinelPlatform.exceptions import DependencyUnavailableError
+from .banshee import WeaponQuery
 from .blob_store import ManifestBlobStore
 from .query_service import ManifestSQLiteQueryService
 
@@ -29,9 +31,10 @@ class ManifestCache:
         if cls._instance is None:
             with cls._instance_lock:
                 if cls._instance is None:
-                    cls._instance = cls(*args, **kwargs)
-                    cls._instance.ensure_manifest()
-                    cls._instance.prewarm_small_tables()
+                    candidate = cls(*args, **kwargs)
+                    candidate.ensure_manifest()
+                    candidate.prewarm_small_tables()
+                    cls._instance = candidate
         return cls._instance
 
     def __init__(
@@ -46,6 +49,7 @@ class ManifestCache:
         self.timeout = timeout
         self.storage_connection_string = storage_connection_string or ""
         self.version: str | None = None
+        self._checked_at = float("-inf")
         self._lock = threading.RLock()
         self._query_service: ManifestSQLiteQueryService | None = None
         self._blob_store = ManifestBlobStore(
@@ -108,6 +112,7 @@ class ManifestCache:
             manifest_version = str(manifest_index["version"])
             sqlite_path = manifest_index["sqlite_path"]
             if self._query_service is not None and self.version == manifest_version:
+                self._checked_at = time.monotonic()
                 return True
 
             manifest_bytes = self._load_manifest_bytes(manifest_version, sqlite_path)
@@ -127,7 +132,17 @@ class ManifestCache:
                 return False
 
             self.version = manifest_version
+            self._checked_at = time.monotonic()
             return True
+
+    def query_weapons(self, query: WeaponQuery) -> dict:
+        """Bind the response and its version under the same refresh lock."""
+        with self._lock:
+            if self._query_service is None or time.monotonic() - self._checked_at >= 300:
+                if not self.ensure_manifest():
+                    raise DependencyUnavailableError("Could not verify the current manifest.")
+            result = self._get_query_service().query_weapons(query)
+            return {"manifestVersion": self.version, **result}
 
     def _get_query_service(self) -> ManifestSQLiteQueryService:
         """Return the initialized query service, ensuring the manifest is ready first."""
