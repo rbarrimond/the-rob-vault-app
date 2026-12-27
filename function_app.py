@@ -37,6 +37,7 @@ from VaultSentinelPlatform.api.http_utils import (
     parse_pagination_params,
 )
 from VaultSentinelPlatform.vault.assistant import VaultAssistant
+from VaultSentinelPlatform.api import banshee_auth
 
 # NOTE: Logging bootstrap for Azure Functions
 # We intentionally configure root logging early so that:
@@ -129,7 +130,7 @@ else:
 # ----------------------
 
 
-@app.route(route="health", methods=["GET"], auth_level=func.AuthLevel.ANONYMOUS)
+@app.route(route="api/health", methods=["GET"], auth_level=func.AuthLevel.ANONYMOUS)
 @endpoint()
 def healthcheck(req: func.HttpRequest) -> func.HttpResponse:
     """
@@ -162,7 +163,7 @@ def healthcheck(req: func.HttpRequest) -> func.HttpResponse:
 # --- Authentication & Session ---
 
 
-@app.route(route="auth", methods=["GET"], auth_level=func.AuthLevel.ANONYMOUS)
+@app.route(route="api/auth", methods=["GET"], auth_level=func.AuthLevel.ANONYMOUS)
 def auth(req: func.HttpRequest) -> func.HttpResponse:
     """
     Handles Bungie OAuth callback.
@@ -216,7 +217,7 @@ def auth(req: func.HttpRequest) -> func.HttpResponse:
     return func.HttpResponse(html_content, mimetype="text/html")
 
 
-@app.route(route="assistant/init", methods=["POST"], auth_level=func.AuthLevel.ANONYMOUS)
+@app.route(route="api/assistant/init", methods=["POST"], auth_level=func.AuthLevel.ANONYMOUS)
 def assistant_init(req: func.HttpRequest) -> func.HttpResponse:
     """
     Initializes the assistant for the user.
@@ -235,7 +236,7 @@ def assistant_init(req: func.HttpRequest) -> func.HttpResponse:
     return json_http_response(result, indent=2)
 
 
-@app.route(route="session", methods=["GET"], auth_level=func.AuthLevel.FUNCTION)
+@app.route(route="api/session", methods=["GET"], auth_level=func.AuthLevel.FUNCTION)
 @endpoint()
 def get_session(req: func.HttpRequest) -> func.HttpResponse:
     """
@@ -254,7 +255,7 @@ def get_session(req: func.HttpRequest) -> func.HttpResponse:
         return func.HttpResponse("Failed to get session data.", status_code=500)
 
 
-@app.route(route="session/token", methods=["GET"], auth_level=func.AuthLevel.FUNCTION)
+@app.route(route="api/session/token", methods=["GET"], auth_level=func.AuthLevel.FUNCTION)
 @endpoint()
 def session_token(req: func.HttpRequest) -> func.HttpResponse:
     """
@@ -273,7 +274,7 @@ def session_token(req: func.HttpRequest) -> func.HttpResponse:
         return func.HttpResponse("Failed to get session token.", status_code=500)
 
 
-@app.route(route="token/refresh", methods=["GET"], auth_level=func.AuthLevel.FUNCTION)
+@app.route(route="api/token/refresh", methods=["GET"], auth_level=func.AuthLevel.FUNCTION)
 @endpoint()
 def refresh_token(req: func.HttpRequest) -> func.HttpResponse:
     """
@@ -302,7 +303,7 @@ def refresh_token(req: func.HttpRequest) -> func.HttpResponse:
 
 # --- Main Functionality Endpoints ---
 
-@app.route(route="vault", methods=["GET"], auth_level=func.AuthLevel.FUNCTION)
+@app.route(route="api/vault", methods=["GET"], auth_level=func.AuthLevel.FUNCTION)
 @endpoint()
 def vault(req: func.HttpRequest) -> func.HttpResponse:
     """
@@ -333,7 +334,7 @@ def vault(req: func.HttpRequest) -> func.HttpResponse:
     return compress_response_if_requested(response_json, req, status_code=status)
 
 
-@app.route(route="characters", methods=["GET"], auth_level=func.AuthLevel.FUNCTION)
+@app.route(route="api/characters", methods=["GET"], auth_level=func.AuthLevel.FUNCTION)
 @endpoint()
 def characters(req: func.HttpRequest) -> func.HttpResponse:
     """
@@ -375,7 +376,7 @@ def characters(req: func.HttpRequest) -> func.HttpResponse:
     return compress_response_if_requested(response_json, req, status_code=status)
 
 
-@app.route(route="vault/decoded", methods=["GET"], auth_level=func.AuthLevel.FUNCTION)
+@app.route(route="api/vault/decoded", methods=["GET"], auth_level=func.AuthLevel.FUNCTION)
 @endpoint()
 def vault_decoded(req: func.HttpRequest) -> func.HttpResponse:
     """
@@ -408,7 +409,7 @@ def vault_decoded(req: func.HttpRequest) -> func.HttpResponse:
         return func.HttpResponse("Failed to decode vault.", status_code=500)
 
 
-@app.route(route="characters/decoded", methods=["GET"], auth_level=func.AuthLevel.FUNCTION)
+@app.route(route="api/characters/decoded", methods=["GET"], auth_level=func.AuthLevel.FUNCTION)
 @endpoint()
 def characters_decoded(req: func.HttpRequest) -> func.HttpResponse:
     """
@@ -441,7 +442,24 @@ def characters_decoded(req: func.HttpRequest) -> func.HttpResponse:
         return func.HttpResponse("Failed to decode character equipment.", status_code=500)
 
 
-@app.route(route="manifest/item", methods=["GET"], auth_level=func.AuthLevel.FUNCTION)
+@app.route(route=".well-known/oauth-protected-resource", methods=["GET"], auth_level=func.AuthLevel.ANONYMOUS)
+def banshee_metadata(req: func.HttpRequest) -> func.HttpResponse:
+    return banshee_auth.metadata()
+
+
+@app.route(route=".well-known/oauth-protected-resource/api/banshee/mcp",
+           methods=["GET"], auth_level=func.AuthLevel.ANONYMOUS)
+def banshee_resource_metadata(req: func.HttpRequest) -> func.HttpResponse:
+    return banshee_auth.metadata()
+
+
+# The worker enforces the delegated bearer token before the SDK processes any message.
+@app.route(route="api/banshee/mcp", methods=["POST", "GET", "DELETE"], auth_level=func.AuthLevel.ANONYMOUS)
+async def banshee_mcp(req: func.HttpRequest) -> func.HttpResponse:
+    return await banshee_auth.serve(req)
+
+
+@app.route(route="api/manifest/item", methods=["GET"], auth_level=func.AuthLevel.FUNCTION)
 @endpoint()
 def manifest_item(req: func.HttpRequest) -> func.HttpResponse:
     """
@@ -474,7 +492,7 @@ def manifest_item(req: func.HttpRequest) -> func.HttpResponse:
 
 # --- DIM Backup and Data Management Endpoints ---
 
-@app.route(route="dim/backup", methods=["POST"], auth_level=func.AuthLevel.FUNCTION)
+@app.route(route="api/dim/backup", methods=["POST"], auth_level=func.AuthLevel.FUNCTION)
 @endpoint()
 def dim_backup(req: func.HttpRequest) -> func.HttpResponse:
     """
@@ -502,7 +520,7 @@ def dim_backup(req: func.HttpRequest) -> func.HttpResponse:
         return func.HttpResponse("Failed to save DIM backup", status_code=500)
 
 
-@app.route(route="dim/list", methods=["GET"], auth_level=func.AuthLevel.FUNCTION)
+@app.route(route="api/dim/list", methods=["GET"], auth_level=func.AuthLevel.FUNCTION)
 @endpoint()
 def dim_list(req: func.HttpRequest) -> func.HttpResponse:
     """
@@ -529,7 +547,7 @@ def dim_list(req: func.HttpRequest) -> func.HttpResponse:
         return func.HttpResponse("Failed to list DIM backups", status_code=500)
 
 
-@app.route(route="query", methods=["POST"], auth_level=func.AuthLevel.FUNCTION)
+@app.route(route="api/query", methods=["POST"], auth_level=func.AuthLevel.FUNCTION)
 @endpoint()
 def query_agent(req: func.HttpRequest) -> func.HttpResponse:
     """
@@ -549,7 +567,7 @@ def query_agent(req: func.HttpRequest) -> func.HttpResponse:
     return json_http_response(result, status_code=200, indent=2)
 
 
-@app.route(route="static/{filename}", methods=["GET"], auth_level=func.AuthLevel.FUNCTION)
+@app.route(route="api/static/{filename}", methods=["GET"], auth_level=func.AuthLevel.FUNCTION)
 def serve_static(req: func.HttpRequest) -> func.HttpResponse:
     """
     [DEPRECATED] This endpoint is deprecated and no longer serves static files.
@@ -570,7 +588,7 @@ def serve_static(req: func.HttpRequest) -> func.HttpResponse:
     )
 
 
-@app.route(route="save", methods=["POST"], auth_level=func.AuthLevel.FUNCTION)
+@app.route(route="api/save", methods=["POST"], auth_level=func.AuthLevel.FUNCTION)
 @endpoint()
 def save_object(req: func.HttpRequest) -> func.HttpResponse:
     """Save an object or file to Azure Blob Storage."""

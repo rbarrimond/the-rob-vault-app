@@ -1,0 +1,219 @@
+"""Exercise the Function, real token validation and SDK transport with offline keys."""
+import asyncio
+import json
+from pathlib import Path
+import time
+from unittest.mock import Mock
+
+import azure.functions as func
+from azure.core import MatchConditions
+from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
+from azure.data.tables import TableEntity
+from cryptography.hazmat.primitives.asymmetric import rsa
+import jwt
+import pytest
+
+import function_app
+from VaultSentinelPlatform.api import banshee_auth as auth
+from VaultSentinelPlatform.api import banshee_mcp as mcp
+from VaultSentinelPlatform.exceptions import DependencyUnavailableError
+
+HOST = "test.azurewebsites.net"
+URL = f"https://{HOST}/api/banshee/mcp"
+TENANT, AUDIENCE, USER, CLIENT = [str(i) * 8 + "-1111-4111-8111-111111111111" for i in range(1, 5)]
+SCOPE = f"api://{TENANT}/banshee-test/weapons.read"
+ISSUER = f"https://login.microsoftonline.com/{TENANT}/v2.0"
+KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+@pytest.fixture(autouse=True)
+def setup(monkeypatch):
+    for k, v in {
+        "WEBSITE_HOSTNAME": HOST, "BANSHEE_TENANT_ID": TENANT, "BANSHEE_AUDIENCE": AUDIENCE,
+        "BANSHEE_SCOPE": SCOPE, "BANSHEE_USERS": USER, "BANSHEE_CLIENTS": CLIENT,
+        "BANSHEE_LIMIT_TABLE": "BansheeLimits",
+    }.items():
+        monkeypatch.setenv(k, v)
+    jwk = jwt.algorithms.RSAAlgorithm.to_jwk(KEY.public_key(), as_dict=True)
+    monkeypatch.setattr(jwt.PyJWKClient, "fetch_data", lambda self: {"keys": [dict(jwk, kid="test")]})
+    auth._keys.cache_clear()
+    monkeypatch.setattr(auth, "_table", Mock(side_effect=AssertionError("Unexpected storage access")))
+
+
+def token(key=KEY, **overrides):
+    now = int(time.time())
+    claims = dict(iss=ISSUER, aud=AUDIENCE, iat=now, nbf=now, exp=now+600, tid=TENANT,
+                  ver="2.0", oid=USER, azp=CLIENT, scp="extra weapons.read")
+    return jwt.encode({**claims, **overrides}, key, algorithm="RS256", headers={"kid": "test"})
+
+
+def request(method="tools/list", params=None, bearer=None, verb="POST", headers=None, body=None):
+    message = {"jsonrpc": "2.0", "method": method, "params": params or {}}
+    if not method.startswith("notifications/"):
+        message["id"] = 1
+    h = {"Host": HOST, "Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+    if bearer:
+        h["Authorization"] = "Bearer " + bearer
+    req = func.HttpRequest(verb, URL, headers={**h, **(headers or {})},
+                           body=body if body is not None else json.dumps(message).encode())
+    return asyncio.run(function_app.banshee_mcp(req))
+
+
+def test_discovery_and_challenge():
+    assert json.loads(function_app.banshee_resource_metadata(None).get_body()) == {
+        "resource": URL, "authorization_servers": [ISSUER], "scopes_supported": [SCOPE],
+        "bearer_methods_supported": ["header"],
+    }
+    res = request(headers={"x-functions-key": "unused", "x-banshee-gateway": "unused"})
+    assert res.status_code == 401
+    assert f'https://{HOST}/.well-known/oauth-protected-resource/api/banshee/mcp' in res.headers["WWW-Authenticate"]
+    assert SCOPE in res.headers["WWW-Authenticate"]
+
+
+@pytest.mark.parametrize("setting", [
+    "BANSHEE_USERS", "BANSHEE_CLIENTS", "BANSHEE_AUDIENCE", "BANSHEE_TENANT_ID",
+    "BANSHEE_SCOPE", "BANSHEE_LIMIT_TABLE", "WEBSITE_HOSTNAME",
+])
+def test_disabled_or_missing_configuration(monkeypatch, setting):
+    monkeypatch.setenv(setting, "")
+    assert request().status_code == 404
+    assert function_app.banshee_metadata(None).status_code == 404
+
+
+@pytest.mark.parametrize("claims,status", [
+    ({"iss": "https://invalid.test/"}, 401), ({"aud": "health"}, 401), ({"tid": USER}, 401),
+    ({"aud": [AUDIENCE, "health"]}, 401), ({"ver": "1.0"}, 401), ({"exp": 1}, 401),
+    ({"nbf": 4102444800}, 401), ({"scp": "weapons.read.all"}, 403), ({"azp": USER}, 403),
+    ({"oid": CLIENT}, 403), ({"oid": None}, 403), ({"scp": None}, 403), ({"idtyp": "app"}, 403),
+])
+def test_deny_ineligible_tokens(claims, status):
+    assert request(bearer=token(**claims)).status_code == status
+    auth._table.assert_not_called()
+
+
+def test_invalid_signature_and_transport():
+    assert request(bearer=token(rsa.generate_private_key(public_exponent=65537, key_size=2048))).status_code == 401
+    assert request(bearer="invalid").status_code == 401
+    assert request(headers={"Host": "elsewhere.test"}).status_code == 421
+    assert request(headers={"Origin": "https://elsewhere.test"}).status_code == 403
+    assert request(bearer=token(), verb="GET").status_code == 405
+    assert request(bearer=token(), body=b"X"*65537).status_code == 413
+    assert request(bearer=token()).status_code == 503
+
+
+@pytest.fixture
+def signed_in(monkeypatch):
+    take = Mock(return_value=True)
+    monkeypatch.setattr(auth, "_take", take)
+    return token()
+
+
+def test_protocol(signed_in):
+    r = request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                "clientInfo": {"name": "offline", "version": "1"}}, signed_in)
+    assert r.status_code == 200
+    result = json.loads(r.get_body())["result"]
+    assert result["serverInfo"]["name"] == "banshee"
+    assert "tools" in result["capabilities"]
+    assert request("notifications/initialized", bearer=signed_in).status_code == 202
+    tools = json.loads(request(bearer=signed_in).get_body())["result"]["tools"]
+    assert {t["name"] for t in tools} == {"searchBansheeWeapons", "getBansheeSockets"}
+    assert all(t["annotations"]["readOnlyHint"] and not t["inputSchema"]["additionalProperties"] for t in tools)
+    assert auth._take.call_count == 3
+
+
+def call(bearer, name, **arguments):
+    res = request("tools/call", {"name": name, "arguments": arguments}, bearer)
+    assert res.status_code == 200
+    return json.loads(res.get_body())["result"]
+
+
+def test_tool_dispatch(signed_in, monkeypatch):
+    read = Mock(return_value={"rows": [], "manifestVersion": "test", "nextOffset": None})
+    monkeypatch.setattr(mcp, "_read", read)
+    assert call(signed_in, "searchBansheeWeapons", perk="Alpha", limit=1)["structuredContent"] == read.return_value
+    assert read.call_args.args[0].params["fetch"] == 2
+    assert call(signed_in, "getBansheeSockets", weaponHash=4294967295, slot=0)["isError"] is False
+    assert read.call_args.args[0].weapon_hash == 4294967295
+    for name, args in [("query", {}), ("getBansheeSockets", {}), ("getBansheeSockets", {"weaponHash": -1}),
+                       ("searchBansheeWeapons", {"sql": "invalid"}), ("searchBansheeWeapons", {"code": "invalid"}),
+                       ("searchBansheeWeapons", {"limit": 201}), ("searchBansheeWeapons", {"perk2": "Beta"})]:
+        assert call(signed_in, name, **args)["isError"]
+    assert read.call_count == 2
+    for error in [KeyError("sensitive"), DependencyUnavailableError("sensitive"), RuntimeError("sensitive")]:
+        read.side_effect = error
+        result = call(signed_in, "getBansheeSockets", weaponHash=42)
+        assert result["isError"] and "sensitive" not in str(result)
+
+
+def test_shared_throttle(monkeypatch):
+    table = Mock()
+    monkeypatch.setattr(auth, "_table", lambda: table)
+    monkeypatch.setattr(auth, "time", Mock(time=lambda: 125))
+    row = TableEntity(PartitionKey="banshee", RowKey=USER, Minute=2, Calls=59)
+    row._metadata["etag"] = "version"
+    table.get_entity.side_effect = [ResourceNotFoundError(), row]
+    table.create_entity.side_effect = ResourceExistsError()
+    assert auth._take(USER)
+    table.update_entity.assert_called_once_with(row, etag="version", match_condition=MatchConditions.IfNotModified)
+    table.get_entity.side_effect = None
+    table.get_entity.return_value = row
+    res = request(bearer=token())
+    assert res.status_code == 429 and res.headers["Retry-After"] == "55"
+    stale = TableEntity(PartitionKey="banshee", RowKey=USER, Minute=1, Calls=60)
+    stale._metadata["etag"] = "old"
+    table.get_entity.side_effect = [stale, row]
+    table.update_entity.side_effect = ResourceModifiedError()
+    assert not auth._take(USER)
+
+
+def test_legacy_paths_and_keys():
+    assert json.loads(Path("host.json").read_text())["extensions"]["http"]["routePrefix"] == ""
+    routes = {t.route: str(t.auth_level) for f in function_app.app.get_functions()
+              if hasattr(t := f.get_trigger(), "route")}
+    public = {"api/health", "api/auth", "api/assistant/init", "api/banshee/mcp",
+              ".well-known/oauth-protected-resource", ".well-known/oauth-protected-resource/api/banshee/mcp"}
+    assert {r for r in routes if routes[r] == "ANONYMOUS"} == public
+    assert {r for r in routes if routes[r] == "FUNCTION"} == {
+        "api/" + item for item in ("session", "session/token", "token/refresh", "vault", "characters",
+                                  "vault/decoded", "characters/decoded", "manifest/item", "dim/backup",
+                                  "dim/list", "query", "static/{filename}", "save")}
+
+
+def test_sdk_client_round_trip(monkeypatch, signed_in):
+    """Run the official MCP client over an in-process Function HTTP adapter."""
+    import httpx
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+    from test_banshee import manifest
+    from VaultSentinelPlatform.manifest.cache import ManifestCache
+
+    cache = ManifestCache()
+    cache._blob_store = Mock()
+    cache._blob_store.get_manifest_index.return_value = {"version": "fixture", "sqlite_path": "test"}
+    cache._blob_store.load_manifest_bytes.return_value = manifest()
+    monkeypatch.setattr(ManifestCache, "_instance", cache)
+
+    async def http(request):
+        assert str(request.url) == URL
+        req = func.HttpRequest(request.method, URL, headers=dict(request.headers), body=await request.aread())
+        response = await function_app.banshee_mcp(req)
+        return httpx.Response(response.status_code, headers=dict(response.headers), content=response.get_body())
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(http),
+                                     headers={"Authorization": "Bearer " + signed_in}) as client:
+            async with streamable_http_client(URL, http_client=client) as (rx, tx, _):
+                async with ClientSession(rx, tx) as session:
+                    await session.initialize()
+                    assert len((await session.list_tools()).tools) == 2
+                    found = await session.call_tool("searchBansheeWeapons", {"type": "Hand Cannon", "limit": 1})
+                    assert not found.isError
+                    key = found.structuredContent["rows"][0]["weapon_hash"]
+                    info = await session.call_tool("getBansheeSockets", {"weaponHash": key, "limit": 2})
+                    assert not info.isError and info.structuredContent["rows"]
+                    assert info.structuredContent["manifestVersion"] == found.structuredContent["manifestVersion"]
+    try:
+        asyncio.run(asyncio.wait_for(run(), timeout=20))
+    finally:
+        cache.close()

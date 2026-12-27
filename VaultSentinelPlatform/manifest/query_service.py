@@ -11,6 +11,7 @@ from collections import defaultdict
 from typing import Any, Never, Optional, Sequence
 
 from VaultSentinelPlatform.common.helpers import normalize_item_hash
+from .banshee import WeaponQuery, prepare
 from VaultSentinelPlatform.config import BUNGIE_REQUIRED_DEFS
 from VaultSentinelPlatform.exceptions import DependencyUnavailableError
 
@@ -27,6 +28,7 @@ class ManifestSQLiteQueryService:
             self._manifest_bytes = bytes(manifest_bytes)
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
+        self._banshee_ready = False
         self._memo = defaultdict(dict)
         self._small_defs: dict[str, dict[str, dict]] = {}
 
@@ -109,6 +111,20 @@ class ManifestSQLiteQueryService:
             if self._conn is not None:
                 self._conn.close()
                 self._conn = None
+                self._banshee_ready = False
+
+    def query_weapons(self, query: WeaponQuery) -> dict:
+        """Install the relational layer on first use for this connection."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                if not self._banshee_ready:
+                    prepare(conn)
+                    self._banshee_ready = True
+                return query.execute(conn)
+            except (sqlite3.Error, OSError) as exc:
+                logging.exception("Banshee manifest query failed.")
+                raise DependencyUnavailableError("Weapon catalog unavailable.") from exc
 
     def prewarm_small_tables(self) -> None:
         """Preload small, frequently used definition tables into memory."""
