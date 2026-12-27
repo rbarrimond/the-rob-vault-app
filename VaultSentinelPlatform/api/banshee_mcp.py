@@ -21,6 +21,26 @@ _SOCKETS = "getBansheeSockets"
 _ARMOR = "searchBansheeArmor"
 _ARMOR_SOCKETS = "getBansheeArmorSockets"
 _TEXT = {"type": "string", "minLength": 1, "maxLength": 128}
+_HASH = {"type": "integer", "minimum": 1, "maximum": 4294967295}
+_SLOT = {"type": "integer", "minimum": 0, "maximum": 65535}
+_INSTANCE = {
+    "type": "object", "additionalProperties": False,
+    "required": ["itemHash", "itemInstanceId", "sockets", "stats"],
+    "properties": {
+        "itemHash": _HASH,
+        "weaponLevel": {**_HASH, "description": "Optional verified Weapon Level objective progress, never Power."},
+        "itemInstanceId": {"type": "string", "pattern": "^[0-9]{1,20}$"},
+        "stats": {"type": "object", "minProperties": 1, "maxProperties": 64,
+                  "additionalProperties": {"type": "integer", "minimum": -100000, "maximum": 100000}},
+        "sockets": {"type": "array", "minItems": 1, "maxItems": 64, "items": {
+            "type": "object", "additionalProperties": False,
+            "required": ["socketIndex", "plugHash", "enabled"],
+            "properties": {"socketIndex": _SLOT, "enabled": {"type": "boolean"},
+                           "plugHash": {"type": ["integer", "null"], "minimum": 0, "maximum": 4294967295},
+                           "plug": {"type": ["string", "null"], "maxLength": 256}},
+        }},
+    },
+}
 _PAGE = {
     "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
     "offset": {"type": "integer", "minimum": 0, "maximum": 1000000, "default": 0},
@@ -44,14 +64,18 @@ def _tool(name, description, fields, required, *, paged=True):
 @_SERVER.list_tools()
 async def list_tools():
     return [
-        _tool(_CALCULATE, "Calculate base and displayed weapon stats plus explicit slot choices. "
-              "Use entry slots and plug hashes from getBansheeSockets. Omit selections for base stats. "
-              "Unselected slots and conditional effects are excluded. Does not establish roll availability.",
-              {"weaponHash": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+        _tool(_CALCULATE, "Default theoretical mode adds explicit entry selections only. Omit selections "
+              "for base stats. For equipped mode match Destiny2MCP search_inventory and get_item_details "
+              "by itemInstanceId. Send instance with itemHash, string itemInstanceId, complete sockets "
+              "and named stats from one snapshot, without selections. Conditional intrinsic bonuses "
+              "are inferred from displayed stats. levelHypothesis is experimental. "
+              "Never use equipped mode to prove roll eligibility.",
+              {"weaponHash": _HASH, "mode": {"type": "string", "enum": ["theoretical", "equipped"],
+                                             "default": "theoretical"},
+               "instance": _INSTANCE,
                "selections": {"type": "array", "maxItems": 64, "items": {
                    "type": "object", "additionalProperties": False, "required": ["slot", "plugHash"],
-                   "properties": {"slot": {"type": "integer", "minimum": 0, "maximum": 65535},
-                                  "plugHash": {"type": "integer", "minimum": 1, "maximum": 4294967295}}}}},
+                   "properties": {"slot": _SLOT, "plugHash": _HASH}}}},
               ["weaponHash"], paged=False),
         _tool(_SEARCH, "Search weapon definitions by name substring, exact type, damage or exact perk names. "
               "perk2 requires perk in a different socket. Results do not imply ownership or availability.",
@@ -68,8 +92,8 @@ async def list_tools():
 
 def _socket_tool(name, key, description):
     return _tool(name, description + " Use the hash from search. Slot is zero-based.",
-                 {key: {"type": "integer", "minimum": 1, "maximum": 4294967295},
-                  "slot": {"type": "integer", "minimum": 0, "maximum": 65535},
+                 {key: _HASH,
+                  "slot": _SLOT,
                   "source": {"type": "string", "enum": ["initial", "intrinsic", "inline", "random", "reusable"]},
                   "plug": _TEXT, "category": _TEXT}, [key])
 
@@ -98,7 +122,7 @@ async def call_tool(name, arguments):
             query = CatalogQuery.parse(fields, item, armor=armor)
     except (ValueError, KeyError):
         if name == _CALCULATE:
-            return _error("Use a weapon hash and at most one plug per zero-based entry slot.")
+            return _error("Use unique entry selections for theoretical mode or one complete instance for equipped mode.")
         return _error("Invalid equipment filters. A second perk requires a first perk.")
     try:
         return await asyncio.to_thread(_read, query)
