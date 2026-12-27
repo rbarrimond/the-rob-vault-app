@@ -42,7 +42,7 @@ Use the [Terraform configuration](https://github.com/rbarrimond/azure-infra/blob
 | --- | --- |
 | `WEBSITE_HOSTNAME` | Platform-supplied default `*.azurewebsites.net` hostname. Use this host even when Vault has a custom domain. |
 | `BANSHEE_TENANT_ID` and `BANSHEE_AUDIENCE` | Tenant UUID and resource application's client ID, respectively. |
-| `BANSHEE_SCOPE` | Full delegated scope `api://<tenant>/banshee-<suffix>/manifest.read`. The token's `scp` must include `manifest.read`. |
+| `BANSHEE_SCOPE` | Full delegated scope `api://<tenant>/banshee-<suffix>/manifest.read`. Use the same URI prefix with `weapons.read` for limited clients. |
 | `BANSHEE_USERS` and `BANSHEE_CLIENTS` | Comma-separated UUIDs for allowed user objects and client applications. |
 | `BANSHEE_LIMIT_TABLE` and `AZURE_STORAGE_CONNECTION_STRING` | Existing storage account and its `BansheeLimits` table. The worker also uses `BUNGIE_API_KEY` to retrieve manifest metadata. |
 
@@ -52,9 +52,13 @@ The Functions host has an empty HTTP route prefix to serve discovery at the orig
 
 - Public discovery is available at `/.well-known/oauth-protected-resource/api/banshee/mcp` and the root fallback `/.well-known/oauth-protected-resource`.
 - Missing or invalid access settings, including a missing table name, disable both metadata and MCP routes with 404. On the MCP route an unexpected Host returns 421 and a disallowed Origin returns 403. A missing storage connection can still allow discovery but prevents rate control.
-- A missing or invalid token returns 401. The challenge points to the path-specific discovery document. The worker checks RS256 against the configured tenant's Entra signing keys, issuer, audience, v2 token lifetime and tenant. It requires the delegated `manifest.read` scope, a permitted client (`azp`) and user (`oid`). Insufficient access returns 403.
+- A missing or invalid token returns 401. The challenge points to the path-specific discovery document. The worker checks RS256 against the configured tenant's Entra signing keys, issuer, audience, v2 token lifetime and tenant. It requires either delegated scope (`manifest.read` or `weapons.read`), a permitted client (`azp`) and user (`oid`). Insufficient access returns 403.
 - Use POST with JSON and accept both JSON and event streams. Responses use JSON. There is no persistent SSE session. Authenticated GET and DELETE return 405. POST bodies over 64 KiB return 413. Browser origins must match the server origin. Native clients may omit Origin.
 - Each authorized user can make 60 POSTs per UTC minute across workers. An Azure Table in the existing storage account keeps the current minute and count per user object ID. Conditional updates protect concurrent requests. A full window or repeated contention returns 429 with Retry-After. An unavailable counter store or signing-key connection failure returns 503. No client IP headers are trusted.
+
+## Permission levels
+
+Request only `weapons.read` for weapon search and socket inspection. The server hides armor tools and rejects direct calls to them for these tokens. Request `manifest.read` for all four tools. A token carrying both scopes gets full catalog access. Discovery lists both scopes, while the default challenge requests the full catalog.
 
 ## Tool contract
 

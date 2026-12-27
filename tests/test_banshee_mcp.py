@@ -61,7 +61,7 @@ def request(method="tools/list", params=None, bearer=None, verb="POST", headers=
 
 def test_discovery_and_challenge():
     assert json.loads(function_app.banshee_resource_metadata(None).get_body()) == {
-        "resource": URL, "authorization_servers": [ISSUER], "scopes_supported": [SCOPE],
+        "resource": URL, "authorization_servers": [ISSUER], "scopes_supported": [SCOPE, SCOPE.replace("manifest.read", "weapons.read")],
         "bearer_methods_supported": ["header"],
     }
     res = request(headers={"x-functions-key": "unused", "x-banshee-gateway": "unused"})
@@ -89,7 +89,7 @@ def test_disabled_or_missing_configuration(monkeypatch, setting):
 @pytest.mark.parametrize("claims,status", [
     ({"iss": "https://invalid.test/"}, 401), ({"aud": "health"}, 401), ({"tid": USER}, 401),
     ({"aud": [AUDIENCE, "health"]}, 401), ({"ver": "1.0"}, 401), ({"exp": 1}, 401),
-    ({"nbf": 4102444800}, 401), ({"scp": "weapons.read"}, 403), ({"scp": "manifest.read.all"}, 403), ({"azp": USER}, 403),
+    ({"nbf": 4102444800}, 401), ({"scp": "weapons.read.all"}, 403), ({"scp": ""}, 403), ({"scp": "manifest.read.all"}, 403), ({"azp": USER}, 403),
     ({"oid": CLIENT}, 403), ({"oid": None}, 403), ({"scp": None}, 403), ({"idtyp": "app"}, 403),
 ])
 def test_deny_ineligible_tokens(claims, status):
@@ -129,8 +129,8 @@ def test_protocol(signed_in):
     assert auth._take.call_count == 3
 
 
-def call(bearer, name, **arguments):
-    res = request("tools/call", {"name": name, "arguments": arguments}, bearer)
+def call(bearer, tool_name, **arguments):
+    res = request("tools/call", {"name": tool_name, "arguments": arguments}, bearer)
     assert res.status_code == 200
     return json.loads(res.get_body())["result"]
 
@@ -229,3 +229,23 @@ def test_sdk_client_round_trip(monkeypatch, signed_in):
         asyncio.run(asyncio.wait_for(run(), timeout=20))
     finally:
         cache.close()
+
+def test_scope_isolation(signed_in, monkeypatch):
+    read = Mock(return_value={"rows": [], "manifestVersion": "test", "nextOffset": None})
+    monkeypatch.setattr(mcp, "_read", read)
+    limited = token(scp="other weapons.read")
+    both = token(scp="weapons.read manifest.read")
+
+    def names(bearer):
+        return {t["name"] for t in json.loads(request(bearer=bearer).get_body())["result"]["tools"]}
+
+    assert len(names(both)) == 4
+    assert names(limited) == {"searchBansheeWeapons", "getBansheeSockets"}
+    assert call(limited, "searchBansheeArmor", name="Helm")["isError"]
+    assert call(limited, "getBansheeArmorSockets", armorHash=1)["isError"]
+    read.assert_not_called()
+    assert not call(limited, "searchBansheeWeapons", name="Test")["isError"]
+    assert not call(limited, "getBansheeSockets", weaponHash=1)["isError"]
+    assert not call(both, "searchBansheeArmor")["isError"]
+    assert len(names(signed_in)) == 4
+    assert len(names(limited)) == 2
