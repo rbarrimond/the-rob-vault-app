@@ -14,7 +14,7 @@ from VaultSentinelPlatform.config import (
     STORAGE_CONNECTION_STRING,
 )
 from VaultSentinelPlatform.exceptions import DependencyUnavailableError
-from .banshee import CatalogQuery
+from .banshee import CatalogQuery, WeaponStatQuery
 from .blob_store import ManifestBlobStore
 from .query_service import ManifestSQLiteQueryService
 
@@ -135,7 +135,7 @@ class ManifestCache:
             self._checked_at = time.monotonic()
             return True
 
-    def query_catalog(self, query: CatalogQuery) -> dict:
+    def query_catalog(self, query: CatalogQuery | WeaponStatQuery) -> dict:
         """Bind the response and its version under the same refresh lock."""
         with self._lock:
             if self._query_service is None or time.monotonic() - self._checked_at >= 300:

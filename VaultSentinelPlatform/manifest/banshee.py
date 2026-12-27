@@ -51,14 +51,11 @@ WHERE m.armor_hash=? ORDER BY m.set_hash,b.pieces,b.perk_hash
 """
 
 _STATS = """
-SELECT json_extract(j.value,'$.statTypeHash') AS stat_hash,
-       json_extract(d.json,'$.displayProperties.name') AS stat_name,
-       json_extract(j.value,'$.value') AS value,
-       json_extract(j.value,'$.isConditionallyActive') AS conditional
-FROM main.DestinyInventoryItemDefinition i JOIN json_each(i.json,'$.investmentStats') j
-LEFT JOIN main.DestinyStatDefinition d
- ON d.id=((json_extract(j.value,'$.statTypeHash')+2147483648)&4294967295)-2147483648
-WHERE i.id=((?+2147483648)&4294967295)-2147483648 ORDER BY j.key
+SELECT i.stat_hash, json_extract(d.json,'$.displayProperties.name') AS stat_name,
+       i.value,i.conditional
+FROM banshee_investment i LEFT JOIN main.DestinyStatDefinition d
+ ON d.id=((i.stat_hash+2147483648)&4294967295)-2147483648
+WHERE i.item_hash=? ORDER BY i.position
 """
 
 _EFFECTS = """
@@ -148,7 +145,9 @@ class CatalogQuery:
             result[kind + "Effects"] = [dict(r) for r in cursor.execute(_EFFECTS, key)]
             if self.armor:
                 result["setBonuses"] = [dict(r) for r in cursor.execute(_SETS, key)]
-                result["investmentStats"] = [dict(r) for r in cursor.execute(_STATS, key)]
+            else:
+                result["baseStats"] = _calculate(cursor, self.item_hash, [])
+            result["investmentStats"] = [dict(r) for r in cursor.execute(_STATS, key)]
             sql = _SOCKETS
         rows = [dict(row) for row in cursor.execute(sql, self.params)]
         limit = self.params["fetch"] - 1
@@ -158,8 +157,7 @@ class CatalogQuery:
             for row in result["rows"]:
                 for field in ("effects", "categories", "insertion_rules", "enabled_rules"):
                     row[field] = json.loads(row[field] or "[]")
-                if self.armor:
-                    row["investmentStats"] = [dict(r) for r in cursor.execute(_STATS, (row["plug_hash"],))]
+                row["investmentStats"] = [dict(r) for r in cursor.execute(_STATS, (row["plug_hash"],))]
         return result
 
 
@@ -172,3 +170,118 @@ def prepare(conn: sqlite3.Connection) -> None:
         if conn.in_transaction:
             conn.rollback()
         raise
+
+# Only the caller's explicit entry slots contribute. Duplicate source evidence
+# validates once, while the same plug selected in different slots counts twice.
+_ELIGIBLE = """
+SELECT 1 FROM banshee_option
+WHERE item_hash=? AND block='entry' AND slot=? AND plug_hash=?
+  AND category_check='listed' AND coalesce(dummy,0)=0
+  AND (source!='random' OR can_roll=1) LIMIT 1
+"""
+
+# Use integer interpolation and ties-to-even rounding. The manifest's display
+# baseline stays separate so consumers can audit curve availability and caps.
+_CALCULATE = """
+WITH inputs(item_hash,base) AS (
+ SELECT :weapon,1 UNION ALL SELECT value,0 FROM json_each(:plugs)
+), totals AS (
+ SELECT stat_hash,
+        sum(CASE WHEN base AND conditional=0 THEN value END) AS base_raw,
+        sum(CASE WHEN NOT base AND conditional=0 THEN value ELSE 0 END) AS modifier,
+        sum(CASE WHEN conditional IS NOT 0 THEN 1 ELSE 0 END) AS excluded_count
+ FROM inputs JOIN banshee_investment USING(item_hash)
+ GROUP BY stat_hash
+), keys AS (
+ SELECT stat_hash FROM totals UNION
+ SELECT stat_hash FROM banshee_display WHERE weapon_hash=:weapon
+), stats AS (
+ SELECT k.stat_hash, json_extract(d.json,'$.displayProperties.name') AS stat_name,
+        w.stat_group_hash AS group_hash, b.display_value AS base_display,
+        t.base_raw,coalesce(t.modifier,0) AS modifier,coalesce(t.excluded_count,0) AS excluded_count,
+        t.base_raw+t.modifier AS raw_total
+ FROM keys k JOIN banshee_weapon w ON w.weapon_hash=:weapon
+ LEFT JOIN totals t USING(stat_hash)
+ LEFT JOIN banshee_display b ON b.weapon_hash=:weapon AND b.stat_hash=k.stat_hash
+ LEFT JOIN main.DestinyStatDefinition d ON d.id=((k.stat_hash+2147483648)&4294967295)-2147483648
+), bounds AS (
+ SELECT s.*,coalesce(max(p.raw) FILTER (WHERE p.raw<=raw_total),min(p.raw)) AS lo,
+        coalesce(min(p.raw) FILTER (WHERE p.raw>=raw_total),max(p.raw)) AS hi
+ FROM stats s LEFT JOIN banshee_curve p USING(group_hash,stat_hash)
+ GROUP BY s.stat_hash
+), segments AS (
+ SELECT b.*,a.display AS start_value,hi-lo AS span,
+        (hi-raw_total)*a.display+(raw_total-lo)*z.display AS numerator
+ FROM bounds b LEFT JOIN banshee_curve a
+ ON a.group_hash=b.group_hash AND a.stat_hash=b.stat_hash AND a.raw=lo
+ LEFT JOIN banshee_curve z
+ ON z.group_hash=b.group_hash AND z.stat_hash=b.stat_hash AND z.raw=hi
+), rounded AS (
+ SELECT *, abs(numerator)/span AS whole, 2*(abs(numerator)%span) AS twice_remainder
+ FROM segments
+)
+SELECT stat_hash,stat_name,base_raw,base_display,modifier,raw_total,excluded_count,
+       CASE WHEN raw_total IS NULL THEN 'missing_base'
+            WHEN lo IS NULL THEN 'missing_curve'
+            WHEN raw_total<lo OR raw_total>hi THEN 'clamped'
+            ELSE 'scaled' END AS scaling,
+       CASE WHEN raw_total IS NULL OR lo IS NULL THEN CASE WHEN modifier=0 THEN base_display END
+            WHEN span=0 THEN start_value
+            ELSE (CASE WHEN numerator<0 THEN -1 ELSE 1 END) *
+              (whole + (twice_remainder>span OR (twice_remainder=span AND whole%2=1)))
+       END AS display_value
+FROM rounded ORDER BY stat_hash
+"""
+
+
+def _calculate(cursor, weapon, plugs):
+    return [dict(r) for r in cursor.execute(_CALCULATE, {"weapon": weapon, "plugs": json.dumps(plugs)})]
+
+
+class InvalidRoll(ValueError):
+    """A selected plug is not eligible for its requested socket."""
+
+
+@dataclass(frozen=True)
+class WeaponStatQuery:
+    weapon: int
+    selections: tuple[tuple[int, int], ...]
+
+    @classmethod
+    def parse(cls, args):
+        if set(args) - {"weaponHash", "selections"}:
+            raise ValueError
+        weapon = args["weaponHash"]
+        choices = args.get("selections", [])
+        if type(weapon) is not int or not 1 <= weapon <= 0xFFFFFFFF:
+            raise ValueError
+        if not isinstance(choices, list) or len(choices) > 64:
+            raise ValueError
+        slots = {}
+        for choice in choices:
+            if not isinstance(choice, dict) or set(choice) != {"slot", "plugHash"}:
+                raise ValueError
+            slot, plug = choice["slot"], choice["plugHash"]
+            if type(slot) is not int or not 0 <= slot <= 65535 or slot in slots:
+                raise ValueError
+            if type(plug) is not int or not 1 <= plug <= 0xFFFFFFFF:
+                raise ValueError
+            slots[slot] = plug
+        return cls(weapon, tuple(sorted(slots.items())))
+
+    def execute(self, conn):
+        cursor = conn.cursor()
+        cursor.row_factory = sqlite3.Row
+        item = cursor.execute("SELECT * FROM banshee_weapon WHERE weapon_hash=?", (self.weapon,)).fetchone()
+        if item is None:
+            raise KeyError("Unknown weapon")
+        chosen = []
+        for slot, plug in self.selections:
+            if not cursor.execute(_ELIGIBLE, (self.weapon, slot, plug)).fetchone():
+                raise InvalidRoll(f"Plug {plug} is not an eligible option for slot {slot}.")
+            name = cursor.execute("SELECT plug_name FROM banshee_plug WHERE plug_hash=?", (plug,)).fetchone()[0]
+            chosen.append({"slot": slot, "plug_hash": plug, "plug_name": name,
+                           "investmentStats": [dict(r) for r in cursor.execute(_STATS, (plug,))]})
+        return {"weapon": dict(item), "selections": chosen,
+                "stats": _calculate(cursor, self.weapon, [plug for _, plug in self.selections]),
+                "basis": "Base plus explicit entry slots only. Conditional and unknown activation excluded."}

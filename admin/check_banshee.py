@@ -9,7 +9,7 @@ from statistics import median
 from time import perf_counter
 
 from VaultSentinelPlatform.manifest import ManifestSQLiteQueryService
-from VaultSentinelPlatform.manifest.banshee import CatalogQuery
+from VaultSentinelPlatform.manifest.banshee import CatalogQuery, WeaponStatQuery
 
 
 def check(path: Path) -> None:
@@ -30,6 +30,8 @@ def check(path: Path) -> None:
     print("Arc Hand Cannon first page", [(r["weapon_name"], r["weapon_hash"]) for r in result["rows"]])
     for label, query in [
         ("Pair", search),
+        ("Weapon stats", WeaponStatQuery(334171687, ())),
+        ("Selected roll", WeaponStatQuery(334171687, ((1, 1926090092), (2, 1968497646)))),
         ("Waking Vigil plugs", CatalogQuery.parse({"plug": "Opening Shot"}, "334171687")),
         ("Weapon option page", CatalogQuery.parse({}, "334171687")),
     ]:
@@ -39,6 +41,18 @@ def check(path: Path) -> None:
             svc.query_catalog(query)
             durations.append((perf_counter() - start) * 1000)
         print(label, "ms p50/p95", round(median(durations), 3), round(sorted(durations)[94], 3))
+
+    scaling = Counter()
+    mismatches = []
+    for (key,) in db.execute("SELECT weapon_hash FROM banshee_weapon"):
+        for stat in svc.query_catalog(WeaponStatQuery(key, ()))["stats"]:
+            scaling[stat["scaling"]] += 1
+            if stat["scaling"] in ("scaled", "clamped") and stat["base_display"] is not None:
+                if stat["base_display"] != stat["display_value"]:
+                    mismatches.append((key, stat))
+    print("Weapon stat coverage", dict(scaling), "mismatches", len(mismatches), mismatches[:2])
+    if mismatches:
+        raise ValueError("Check display interpolation against the manifest")
 
     # Independent expansion of raw JSON. Compare complete multisets per item,
     # preserving slots, provenance, duplicate plug positions and nullable flags.

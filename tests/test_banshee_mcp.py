@@ -123,7 +123,7 @@ def test_protocol(signed_in):
     assert "tools" in result["capabilities"]
     assert request("notifications/initialized", bearer=signed_in).status_code == 202
     tools = json.loads(request(bearer=signed_in).get_body())["result"]["tools"]
-    assert {t["name"] for t in tools} == {"searchBansheeWeapons", "getBansheeSockets",
+    assert {t["name"] for t in tools} == {"calculateBansheeWeaponStats", "searchBansheeWeapons", "getBansheeSockets",
                                            "searchBansheeArmor", "getBansheeArmorSockets"}
     assert all(t["annotations"]["readOnlyHint"] and not t["inputSchema"]["additionalProperties"] for t in tools)
     assert auth._take.call_count == 3
@@ -214,7 +214,7 @@ def test_sdk_client_round_trip(monkeypatch, signed_in):
             async with streamable_http_client(URL, http_client=client) as (rx, tx, _):
                 async with ClientSession(rx, tx) as session:
                     await session.initialize()
-                    assert len((await session.list_tools()).tools) == 4
+                    assert len((await session.list_tools()).tools) == 5
                     armor = await session.call_tool("searchBansheeArmor", {"className": "Hunter"})
                     key = armor.structuredContent["rows"][0]["armor_hash"]
                     mods = await session.call_tool("getBansheeArmorSockets", {"armorHash": key, "plug": "Test Mod"})
@@ -222,6 +222,10 @@ def test_sdk_client_round_trip(monkeypatch, signed_in):
                     found = await session.call_tool("searchBansheeWeapons", {"type": "Hand Cannon", "limit": 1})
                     assert not found.isError
                     key = found.structuredContent["rows"][0]["weapon_hash"]
+                    roll = await session.call_tool("calculateBansheeWeaponStats", {
+                        "weaponHash": key, "selections": [{"slot": 0, "plugHash": 10}]})
+                    assert not roll.isError and roll.structuredContent["stats"][0]["raw_total"] == 45
+                    assert roll.structuredContent["manifestVersion"] == found.structuredContent["manifestVersion"]
                     info = await session.call_tool("getBansheeSockets", {"weaponHash": key, "limit": 2})
                     assert not info.isError and info.structuredContent["rows"]
                     assert info.structuredContent["manifestVersion"] == found.structuredContent["manifestVersion"]
@@ -239,13 +243,16 @@ def test_scope_isolation(signed_in, monkeypatch):
     def names(bearer):
         return {t["name"] for t in json.loads(request(bearer=bearer).get_body())["result"]["tools"]}
 
-    assert len(names(both)) == 4
-    assert names(limited) == {"searchBansheeWeapons", "getBansheeSockets"}
+    assert len(names(both)) == 5
+    assert names(limited) == {"calculateBansheeWeaponStats", "searchBansheeWeapons", "getBansheeSockets"}
     assert call(limited, "searchBansheeArmor", name="Helm")["isError"]
     assert call(limited, "getBansheeArmorSockets", armorHash=1)["isError"]
     read.assert_not_called()
+    assert not call(limited, "calculateBansheeWeaponStats", weaponHash=1)["isError"]
+    assert call(limited, "calculateBansheeWeaponStats", weaponHash=1, selections=[
+        {"slot": 0, "plugHash": 10}, {"slot": 0, "plugHash": 11}])["isError"]
     assert not call(limited, "searchBansheeWeapons", name="Test")["isError"]
     assert not call(limited, "getBansheeSockets", weaponHash=1)["isError"]
     assert not call(both, "searchBansheeArmor")["isError"]
-    assert len(names(signed_in)) == 4
-    assert len(names(limited)) == 2
+    assert len(names(signed_in)) == 5
+    assert len(names(limited)) == 3
