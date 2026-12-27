@@ -58,13 +58,14 @@ The Functions host has an empty HTTP route prefix to serve discovery at the orig
 
 ## Permission levels
 
-Request only `weapons.read` for weapon search and socket inspection. The server hides armor tools and rejects direct calls to them for these tokens. Request `manifest.read` for all four tools. A token carrying both scopes gets full catalog access. Discovery lists both scopes, while the default challenge requests the full catalog.
+Request only `weapons.read` for weapon search, socket inspection and stat calculations. The server hides armor tools and rejects direct calls to them for these tokens. Request `manifest.read` for all five tools. A token carrying both scopes gets full catalog access. Discovery lists both scopes, while the default challenge requests the full catalog.
 
 ## Tool contract
 
 | Tool | Inputs |
 | --- | --- |
 | `searchBansheeWeapons` | Optional `name` substring, exact `type`, `damage`, `perk` and `perk2`. A second perk requires the first and must occupy a different socket. |
+| `calculateBansheeWeaponStats` | Required `weaponHash`, optional `selections` of up to 64 distinct entry slots. Returns one unpaged result. |
 | `getBansheeSockets` | Required integer `weaponHash` (1–4294967295). Optional zero-based `slot` (0–65535), exact `plug` and `source` (initial, intrinsic, inline, random or reusable). |
 | `searchBansheeArmor` | Optional `name` substring and exact `className`, `slotName` (e.g. Gauntlets), `tier`, `setName`, `archetype` (rollable random option). |
 | `getBansheeArmorSockets` | Pass `armor_hash` as integer `armorHash`. Same optional filters as weapon sockets. Both socket tools also accept an exact plug category identifier via `category`. |
@@ -73,10 +74,30 @@ For example, search for `{"setName":"Thriving Survivor","slotName":"Gauntlets"}`
 
 Armor detail includes `armor`, `armorEffects`, definition-level `investmentStats` and `setBonuses`. Filter by `armor_archetypes` for primary and secondary stat descriptions, `armor_stats` for per-plug stat values, or `core.gear_systems.armor_tiering.plugs.tuning.mods` for tuning options. Conditional stats, random alternatives and duplicates across sources must not be summed into an owned roll. These definitions do not establish roll probabilities or feasible cross-socket combinations.
 
-Use the search result’s `weapon_hash` as the socket tool’s `weaponHash`. Text filters take 1–128 characters. All tools return `manifestVersion`, `rows` and `nextOffset`. Use `limit` (1–200, default 50) and `offset` (0–1000000, default 0). A null next offset ends the result. Restart pagination if the version changes. Weapon socket responses include `weapon` and `weaponEffects`. Without a source or plug filter an empty socket has null option fields. Text filters follow SQLite's ASCII case folding. Invalid filters, missing definitions and catalog failures surface as tool errors.
+Use the search result’s `weapon_hash` as the socket tool’s `weaponHash`. Text filters take 1–128 characters. Search and socket tools return `manifestVersion`, `rows` and `nextOffset`. Use `limit` (1–200, default 50) and `offset` (0–1000000, default 0). A null next offset ends the result. Restart pagination if the version changes. Weapon socket responses include `weapon` and `weaponEffects`. Without a source or plug filter an empty socket has null option fields. Text filters follow SQLite's ASCII case folding. Invalid filters, missing definitions and catalog failures surface as tool errors.
+
+## Weapon stats and selected rolls
+
+Use `getBansheeSockets` to read `baseStats`, the raw weapon `investmentStats`, and each plug’s `investmentStats`. Use the zero-based entry slot and unsigned plug hash together. Check that manifest versions match between calls. For example, pass the following to `calculateBansheeWeaponStats` for Waking Vigil with TrueSight HCS and Armor-Piercing Rounds.
+
+```json
+{
+  "weaponHash": 334171687,
+  "selections": [
+    {"slot": 1, "plugHash": 1926090092},
+    {"slot": 2, "plugHash": 1968497646}
+  ]
+}
+```
+
+In the tested manifest, Range rises from 37 to 45. RPM stays at 140 despite a raw value of 60. Omit selections for the unmodified definition. To compare two rolls, send each complete set of chosen plugs separately. Unselected slots add nothing, including initial plugs. Include the specific masterwork tier if applicable.
+
+- Each selected plug must be non-dummy and whitelisted for its slot with initial, inline, reusable or explicitly rollable random evidence. Repeated sources never multiply the modifier. This does not prove ownership, current availability, cross-slot crafting legality or activation in combat.
+- The response includes `manifestVersion`, `weapon`, `selections` and `stats`. Match by `stat_hash` even where the name is blank. The calculator sums unconditional modifiers before scaling. Conditional or unknown activation stays in the investment rows and contributes to `excluded_count` only.
+- `banshee_investment` stores ordered investments, `banshee_display` the published baseline and `banshee_curve` the stat group breakpoints. SQL uses piecewise linear interpolation rounded to the nearest even integer on ties. Inputs outside the curve clamp to its endpoints. With a missing raw base or curve, the tool preserves an unchanged published display value but leaves a modified display unknown. Check `scaling` before comparing values.
 
 ## Validation and rollback
 
-Run `python -m pytest tests` and `python -m admin.check_banshee "$manifest"`. The SDK client test exercises initialization, tool listing and all four tools against SQLite in process using local signing keys. The manifest check independently expands the input JSON and checks every source row, position and perk reference.
+Run `python -m pytest tests` and `python -m admin.check_banshee "$manifest"`. The SDK client test exercises initialization, tool listing and all five tools against SQLite in process using local signing keys. The manifest check independently expands the input JSON and checks every source row, position and perk reference.
 
 After deployment check OAuth and reconnect in the actual client. Verify the existing health check, Bungie callback, key-protected Vault APIs and timer separately. Check cold initialization time and peak memory during a manifest refresh. To roll back, disable the connector and restore the previous Function App package including its matching host.json. Restore the matching worker scope and client grant as described in the infrastructure migration guide.

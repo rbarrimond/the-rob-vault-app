@@ -8,7 +8,7 @@ import pytest
 
 from VaultSentinelPlatform.exceptions import DependencyUnavailableError
 from VaultSentinelPlatform.manifest import ManifestCache, ManifestSQLiteQueryService
-from VaultSentinelPlatform.manifest.banshee import CatalogQuery, prepare
+from VaultSentinelPlatform.manifest.banshee import CatalogQuery, InvalidRoll, WeaponStatQuery, prepare
 
 WEAPON = 4294967295
 
@@ -22,7 +22,7 @@ def manifest(name="Test Cannon"):
                    (signed, json.dumps({"hash": key, **fields})))
 
     for table in ("InventoryItem", "DamageType", "SandboxPerk", "SocketType",
-                  "SocketCategory", "PlugSet", "EquipableItemSet", "Stat"):
+                  "SocketCategory", "PlugSet", "EquipableItemSet", "Stat", "StatGroup"):
         db.execute(f"CREATE TABLE Destiny{table}Definition(id INTEGER PRIMARY KEY,json TEXT)")
     insert("DamageType", 2**31, displayProperties={"name": "Arc"})
     insert("SandboxPerk", 42, displayProperties={"name": "Effect", "description": "Details"})
@@ -30,13 +30,20 @@ def manifest(name="Test Cannon"):
     insert("SocketCategory", 123, displayProperties={"name": "WEAPON PERKS"})
     for key, label in enumerate(["Alpha", "Beta", "Gamma", "Disabled", "Mismatch"], start=10):
         insert("InventoryItem", key, displayProperties={"name": label}, itemType=19,
+               investmentStats=[{"statTypeHash": 89, "value": 5, "isConditionallyActive": False},
+                                {"statTypeHash": 89, "value": 99, "isConditionallyActive": True}],
                plug={"plugCategoryHash": 7, "plugCategoryIdentifier": "bad" if key==14 else "frames"},
                perks=[{"perkHash": 42}, {"perkHash": 88}])
     insert("InventoryItem", 15, redacted=True)
     for key, items in [(100, [10,11,13,14]), (101,[12]), (102,[11,15])]:
         insert("PlugSet", key, reusablePlugItems=[
             {"plugItemHash": item, "currentlyCanRoll": item!=13} for item in items])
-    insert("InventoryItem", WEAPON, itemType=3, itemTypeDisplayName="Hand Cannon",
+    insert("StatGroup", 3000000001, scaledStats=[
+        {"statHash": 89, "displayInterpolation": [{"value": 0, "weight": 0}, {"value": 50, "weight": 25},
+                                                 {"value": 100, "weight": 100}]}])
+    insert("InventoryItem", WEAPON, stats={"statGroupHash": 3000000001,
+           "stats": {"89": {"statHash": 89, "value": 20}}},
+           investmentStats=[{"statTypeHash": 89, "value": 40, "isConditionallyActive": False}], itemType=3, itemTypeDisplayName="Hand Cannon",
            defaultDamageTypeHash=2**31, displayProperties={"name": name}, perks=[{"perkHash": 42}],
            sockets={"socketEntries": [
                {"socketTypeHash": 99, "singleInitialItemHash": 10, "randomizedPlugSetHash": 100,
@@ -190,3 +197,57 @@ def test_armor_catalog(service):
         armor(str(WEAPON))
     with pytest.raises(KeyError):
         service.query_catalog(CatalogQuery.parse({}, key))
+
+
+def test_roll_counts_one_plug_once_across_sources(service):
+    base = service.query_catalog(WeaponStatQuery(WEAPON, ()))
+    assert base["stats"][0]["display_value"] == 20
+    socket = service.query_catalog(CatalogQuery.parse({"slot": "0"}, str(WEAPON)))
+    assert socket["baseStats"] == base["stats"]
+    assert socket["rows"][0]["investmentStats"][0]["value"] == 5
+    # Plug 10 occurs as initial, inline and random. Its conditional +99 stays separate.
+    one = service.query_catalog(WeaponStatQuery(WEAPON, ((0, 10),)))
+    stat = one["stats"][0]
+    assert (stat["modifier"], stat["raw_total"], stat["display_value"]) == (5, 45, 22)
+    assert stat["excluded_count"] == 1
+    assert one["selections"][0]["investmentStats"][1]["conditional"] == 1
+    # Plug 11 is eligible in both slots. Each explicit slot contributes once.
+    two = service.query_catalog(WeaponStatQuery(WEAPON, ((0, 11), (1, 11))))
+    assert two["stats"][0]["display_value"] == 25
+    assert service.query_catalog(WeaponStatQuery(WEAPON, ())) == base
+
+
+@pytest.mark.parametrize("slot,plug", [(0, 13), (0, 14), (1, 15), (1, 10), (42, 10)])
+def test_ineligible_roll(service, slot, plug):
+    with pytest.raises(InvalidRoll):
+        service.query_catalog(WeaponStatQuery(WEAPON, ((slot, plug),)))
+
+
+@pytest.mark.parametrize("args", [
+    {"weaponHash": 0}, {"weaponHash": True}, {"weaponHash": 2**32},
+    {"weaponHash": 1, "sql": "SELECT 1"}, {"weaponHash": 1, "selections": None},
+    {"weaponHash": 1, "selections": [{"slot": -1, "plugHash": 1}]},
+    {"weaponHash": 1, "selections": [{"slot": 0, "plugHash": False}]},
+    {"weaponHash": 1, "selections": [{"slot": 0, "plugHash": 1}] * 65},
+])
+def test_invalid_stat_request(args):
+    with pytest.raises(ValueError):
+        WeaponStatQuery.parse(args)
+
+
+def test_stat_caps_rounding_and_missing_data(service):
+    with pytest.raises(KeyError):
+        service.query_catalog(WeaponStatQuery(3000000000, ()))
+    db = service.connect()
+    query = WeaponStatQuery(WEAPON, ((0, 10),))
+    for value, expected in [(-60, 0), (80, 100), (7, 24)]:
+        db.execute("UPDATE banshee_investment SET value=? WHERE item_hash=10 AND conditional=0", (value,))
+        stat = service.query_catalog(query)["stats"][0]
+        assert stat["display_value"] == expected
+        assert stat["scaling"] == ("scaled" if value == 7 else "clamped")
+    db.execute("DELETE FROM banshee_curve")
+    stat = service.query_catalog(query)["stats"][0]
+    assert stat["scaling"] == "missing_curve" and stat["display_value"] is None
+    db.execute("DELETE FROM banshee_investment WHERE item_hash=?", (WEAPON,))
+    stat = service.query_catalog(query)["stats"][0]
+    assert stat["scaling"] == "missing_base" and stat["raw_total"] is None

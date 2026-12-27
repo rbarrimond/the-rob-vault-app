@@ -8,6 +8,7 @@ Base each gear recommendation on available evidence. Identify the character or v
 | --- | --- |
 | Owned items and current rolls | Use the connected Destiny2MCP inventory tools when available. For this repository’s Vault HTTP interface, use the raw and decoded inventory operations below. Identify cached results as snapshots. |
 | Possible weapon rolls, perks and sockets | Use [Banshee](banshee.md). Pass the result’s `weapon_hash` as `weaponHash`. Match a definition to an owned item by hash and verify equipped plugs on the instance. Several releases can share a name. |
+| Weapon stat comparisons | Call `calculateBansheeWeaponStats` for each roll, including each chosen barrel, magazine, perk, mod and masterwork slot explicitly. Compare display values by stat hash within one manifest version. Keep conditional perks separate. |
 | Armor definitions, mods, exotic effects and sets | Use `searchBansheeArmor`, then pass `armor_hash` as `armorHash` to `getBansheeArmorSockets`. Check plug hashes, costs and rules for variants with the same name. Verify actual stats and active set counts against equipped instances. |
 | Manifest definition | Use `GET /api/manifest/item` with integer `hash` and optional definition `type`. |
 | DIM backups | `POST /api/dim/backup` stores a string `dim_backup` for `membership_id`. `GET /api/dim/list` lists blob names for the stored membership. There is no backup download operation here. |

@@ -4,6 +4,7 @@ SAVEPOINT build_banshee;
 CREATE TEMP TABLE banshee_weapon AS
 SELECT i.id & 4294967295 AS weapon_hash,
        json_extract(i.json,'$.displayProperties.name') AS weapon_name,
+       json_extract(i.json,'$.stats.statGroupHash') AS stat_group_hash,
        json_extract(i.json,'$.itemTypeDisplayName') AS weapon_type,
        json_extract(i.json,'$.itemSubType') AS subtype,
        json_extract(i.json,'$.inventory.tierTypeName') AS tier,
@@ -69,6 +70,32 @@ SELECT id & 4294967295 AS plug_hash,
 FROM main.DestinyInventoryItemDefinition WHERE json_type(json,'$.plug')='object';
 CREATE UNIQUE INDEX temp.bp_id ON banshee_plug(plug_hash);
 CREATE INDEX temp.bp_name ON banshee_plug(plug_name COLLATE NOCASE);
+
+-- Keep duplicate investments and condition flags. Item and plug hashes share
+-- the inventory item namespace. Do not multiply investments by source rows.
+CREATE TEMP TABLE banshee_investment AS
+SELECT i.id & 4294967295 AS item_hash, j.key AS position,
+       json_extract(j.value,'$.statTypeHash') AS stat_hash,
+       json_extract(j.value,'$.value') AS value,
+       json_extract(j.value,'$.isConditionallyActive') AS conditional
+FROM main.DestinyInventoryItemDefinition i JOIN json_each(i.json,'$.investmentStats') j
+WHERE (i.id & 4294967295) IN (SELECT item_hash FROM banshee_equipment UNION SELECT plug_hash FROM banshee_plug);
+CREATE INDEX temp.binv ON banshee_investment(item_hash,position);
+
+CREATE TEMP TABLE banshee_display AS
+SELECT w.weapon_hash, json_extract(j.value,'$.statHash') AS stat_hash,
+       json_extract(j.value,'$.value') AS display_value
+FROM banshee_weapon w JOIN main.DestinyInventoryItemDefinition i
+ ON i.id=((w.weapon_hash+2147483648)&4294967295)-2147483648
+JOIN json_each(i.json,'$.stats.stats') j;
+CREATE UNIQUE INDEX temp.bdisplay ON banshee_display(weapon_hash,stat_hash);
+
+CREATE TEMP TABLE banshee_curve AS
+SELECT d.id & 4294967295 AS group_hash, json_extract(s.value,'$.statHash') AS stat_hash,
+       json_extract(p.value,'$.value') AS raw, json_extract(p.value,'$.weight') AS display
+FROM main.DestinyStatGroupDefinition d JOIN json_each(d.json,'$.scaledStats') s
+JOIN json_each(s.value,'$.displayInterpolation') p;
+CREATE UNIQUE INDEX temp.bcurve ON banshee_curve(group_hash,stat_hash,raw);
 
 -- The named trait plug and its sandbox effect(s) have different identities.
 -- Keep every effect, including unresolved hashes and non-visible effects.

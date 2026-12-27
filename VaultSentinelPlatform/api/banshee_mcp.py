@@ -9,12 +9,13 @@ from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
 
 from VaultSentinelPlatform.exceptions import DependencyUnavailableError
-from VaultSentinelPlatform.manifest.banshee import CatalogQuery
+from VaultSentinelPlatform.manifest.banshee import CatalogQuery, InvalidRoll, WeaponStatQuery
 from VaultSentinelPlatform.manifest.cache import ManifestCache
 
 _LOG = logging.getLogger(__name__)
 _SERVER = Server("banshee")
 _WEAPON_SERVER = Server("banshee")
+_CALCULATE = "calculateBansheeWeaponStats"
 _SEARCH = "searchBansheeWeapons"
 _SOCKETS = "getBansheeSockets"
 _ARMOR = "searchBansheeArmor"
@@ -26,13 +27,16 @@ _PAGE = {
 }
 
 
-def _tool(name, description, fields, required):
+def _tool(name, description, fields, required, *, paged=True):
+    if paged:
+        description += " Use nextOffset for the next page. Restart if manifestVersion changes."
+        fields = {**fields, **_PAGE}
     return types.Tool(
         name=name,
-        description=description + " Use nextOffset for the next page. Restart if manifestVersion changes.",
+        description=description,
         annotations=types.ToolAnnotations(readOnlyHint=True, destructiveHint=False,
                                           idempotentHint=True, openWorldHint=False),
-        inputSchema={"type": "object", "properties": {**fields, **_PAGE},
+        inputSchema={"type": "object", "properties": fields,
                      "required": required, "additionalProperties": False},
     )
 
@@ -40,13 +44,22 @@ def _tool(name, description, fields, required):
 @_SERVER.list_tools()
 async def list_tools():
     return [
+        _tool(_CALCULATE, "Calculate base and displayed weapon stats plus explicit slot choices. "
+              "Use entry slots and plug hashes from getBansheeSockets. Omit selections for base stats. "
+              "Unselected slots and conditional effects are excluded. Does not establish roll availability.",
+              {"weaponHash": {"type": "integer", "minimum": 1, "maximum": 4294967295},
+               "selections": {"type": "array", "maxItems": 64, "items": {
+                   "type": "object", "additionalProperties": False, "required": ["slot", "plugHash"],
+                   "properties": {"slot": {"type": "integer", "minimum": 0, "maximum": 65535},
+                                  "plugHash": {"type": "integer", "minimum": 1, "maximum": 4294967295}}}}},
+              ["weaponHash"], paged=False),
         _tool(_SEARCH, "Search weapon definitions by name substring, exact type, damage or exact perk names. "
               "perk2 requires perk in a different socket. Results do not imply ownership or availability.",
               {k: _TEXT for k in ("name", "type", "damage", "perk", "perk2")}, []),
         _tool(_ARMOR, "Find armor definitions by name substring or exact className, slotName "
               "(e.g. Gauntlets), tier, setName or possible random archetype. No ownership data.",
               {k: _TEXT for k in ("name", "className", "slotName", "tier", "setName", "archetype")}, []),
-        _socket_tool(_SOCKETS, "weaponHash", "Inspect weapon sockets, compatibility and effects."),
+        _socket_tool(_SOCKETS, "weaponHash", "Inspect weapon base stats, plug stat modifiers, sockets and effects."),
         _socket_tool(_ARMOR_SOCKETS, "armorHash", "Inspect armor mods, costs, rules, exotic effects "
                      "and set bonuses. Filter category by armor_archetypes, armor_stats or "
                      "core.gear_systems.armor_tiering.plugs.tuning.mods. Options are not owned rolls."),
@@ -71,17 +84,26 @@ def _error(message):
 
 @_SERVER.call_tool()
 async def call_tool(name, arguments):
-    if name not in (_SEARCH, _SOCKETS, _ARMOR, _ARMOR_SOCKETS):
+    if name not in (_SEARCH, _SOCKETS, _ARMOR, _ARMOR_SOCKETS, _CALCULATE):
         return _error("Unknown Banshee tool.")
-    fields = {k: str(v) for k, v in arguments.items()}
     try:
-        armor = name in (_ARMOR, _ARMOR_SOCKETS)
-        item = fields.pop("armorHash" if armor else "weaponHash") if name in (_SOCKETS, _ARMOR_SOCKETS) else None
-        query = CatalogQuery.parse(fields, item, armor=armor)
+        if name == _CALCULATE:
+            query = WeaponStatQuery.parse(arguments)
+        else:
+            fields = {k: str(v) for k, v in arguments.items()}
+            armor = name in (_ARMOR, _ARMOR_SOCKETS)
+            item = None
+            if name in (_SOCKETS, _ARMOR_SOCKETS):
+                item = fields.pop("armorHash" if armor else "weaponHash")
+            query = CatalogQuery.parse(fields, item, armor=armor)
     except (ValueError, KeyError):
+        if name == _CALCULATE:
+            return _error("Use a weapon hash and at most one plug per zero-based entry slot.")
         return _error("Invalid equipment filters. A second perk requires a first perk.")
     try:
         return await asyncio.to_thread(_read, query)
+    except InvalidRoll as exc:
+        return _error(str(exc))
     except KeyError:
         return _error("Unknown equipment hash.")
     except DependencyUnavailableError:
@@ -94,12 +116,12 @@ async def call_tool(name, arguments):
 # Separate servers keep the SDK tool caches isolated across concurrent callers.
 @_WEAPON_SERVER.list_tools()
 async def weapon_tools():
-    return [tool for tool in await list_tools() if tool.name in (_SEARCH, _SOCKETS)]
+    return [tool for tool in await list_tools() if tool.name in (_SEARCH, _SOCKETS, _CALCULATE)]
 
 
 @_WEAPON_SERVER.call_tool()
 async def call_weapon_tool(name, arguments):
-    if name not in (_SEARCH, _SOCKETS):
+    if name not in (_SEARCH, _SOCKETS, _CALCULATE):
         return _error("Tool unavailable with this scope.")
     return await call_tool(name, arguments)
 
