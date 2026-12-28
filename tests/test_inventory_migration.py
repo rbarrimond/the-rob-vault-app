@@ -55,7 +55,6 @@ def mcp(monkeypatch):
     for name in ("vault", "vault_decoded", "characters", "characters_decoded"):
         monkeypatch.setattr(app, name, blocked)
 
-
     def invoke(name, args):
         if name == "search_inventory":
             assert args["limit"] == 200
@@ -67,7 +66,7 @@ def mcp(monkeypatch):
             }[args["query"]]
             return {"items": rows, "count": len(rows), "total": len(rows)}
         if name == "get_profile":
-            return {"characters": [{"characterId": c, "power": 100} for c in ("c1", "c2")]}
+            return {"characters": [{"characterId": c, "class": "Hunter", "power": 100} for c in ("c1", "c2")]}
         if name == "get_character":
             equipped = [{"itemInstanceId": "44", "itemHash": 9}] if args["character_id"] == "c1" else []
             return {"equipped": equipped, "power": 100, "class": "Hunter"}
@@ -195,7 +194,8 @@ def test_dim_round_trip_uses_session_membership(assistant):
     assistant.list_dim_backups.assert_called_once_with("member")
 
 
-def test_forced_decode_still_syncs_full_snapshot(monkeypatch):
+@pytest.fixture
+def persistence(monkeypatch):
     from VaultSentinelPlatform.vault import assistant as vault
 
     monkeypatch.setattr(vault.ManifestCache, "instance", Mock())
@@ -211,11 +211,18 @@ def test_forced_decode_still_syncs_full_snapshot(monkeypatch):
     monkeypatch.setattr(vault, "save_blob", save)
     database = Mock()
     monkeypatch.setattr(vault, "VaultSentinelDBAgent", database)
+    return service, database.instance.return_value, save
+
+
+def test_forced_decode_still_syncs_full_snapshot(monkeypatch, persistence):
+    from VaultSentinelPlatform.vault import assistant as vault
+
+    service, database, save = persistence
     full = [decoded_item(A), decoded_item(B)]
     model = Mock(items=[Mock(model_dump=Mock(return_value=item)) for item in full])
     monkeypatch.setattr(vault.VaultModel, "from_components", Mock(return_value=model))
     assert service.decode_vault(include_perks=True, force_refresh=True, limit=1) == (full[:1], 200)
-    database.instance.return_value.persist_vault.assert_called_once_with(model, "member", "3")
+    database.persist_vault.assert_called_once_with(model, "member", "3")
     assert json.loads(save.call_args.args[-1]) == full
 
 
@@ -226,3 +233,54 @@ def test_changed_partition_is_rejected():
                                {"total": 1, "count": 1, "items": [row]}])
     with pytest.raises(ValueError, match="changed"):
         inventory(search, "is:invault")
+
+
+def test_forced_character_decode_syncs_all_items_despite_paging(monkeypatch, persistence):
+    from VaultSentinelPlatform.vault import assistant as vault
+
+    service, database, save = persistence
+    raw = {"c1": {"characterId": "c1", "items": [{"itemHash": 7}, {"itemHash": 7}]}}
+    monkeypatch.setattr(vault, "load_blob", Mock(return_value=json.dumps(raw).encode()))
+    full = [decoded_item(A), decoded_item(B)]
+    model = Mock(items=[Mock(model_dump=Mock(return_value=item)) for item in full])
+    model.model_dump.return_value = {"charId": "c1"}
+    monkeypatch.setattr(vault.CharacterModel, "from_components", Mock(return_value=model))
+    page, status = service.decode_characters(include_perks=True, force_refresh=True, limit=1, offset=1)
+    assert status == 200
+    assert page == [{"charId": "c1", "items": full[1:]}]
+    database.persist_characters.assert_called_once_with([model], "member", "3")
+    assert json.loads(save.call_args.args[-1]) == [{"charId": "c1", "items": full}]
+
+
+def test_complete_page_rejects_duplicate_instances_but_preserves_stacks():
+    stack = {"itemHash": 8, "quantity": 2}
+    search = Mock(return_value={"count": 2, "total": 2, "items": [stack, stack]})
+    assert inventory(search, "is:invault") == [stack, stack]
+    search.return_value["items"] = [{"itemInstanceId": A}] * 2
+    with pytest.raises(ValueError, match="changed"):
+        inventory(search, "is:invault")
+
+
+def test_equal_count_substitution_during_split_is_rejected():
+    def page(key, total):
+        return {"count": 1, "total": total, "items": [{"itemInstanceId": key}]}
+
+    search = Mock(side_effect=[page(A, 2), page(B, 1), page("33", 1)])
+    with pytest.raises(ValueError, match="changed"):
+        inventory(search, "is:invault")
+
+
+@pytest.mark.parametrize("change", ["owner", "equipped", "power", "class"])
+def test_character_snapshot_drift_fails_closed(mcp, change):
+    def changed(name, args):
+        result = mcp(name, args)
+        if name == "search_inventory" and change == "owner":
+            result["items"][0]["characterId"] = "unknown"
+        if name == "search_inventory" and change == "equipped":
+            result["items"][0]["itemInstanceId"] = "44"
+        if name == "get_character" and change in ("power", "class"):
+            result[change] = 99 if change == "power" else "Warlock"
+        return result
+
+    with pytest.raises(ValueError, match="Restart"):
+        characters(changed)

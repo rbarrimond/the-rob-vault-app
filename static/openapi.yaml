@@ -222,7 +222,7 @@ paths:
       operationId: getCharacterEquipment
       deprecated: true
       description: |
-        Deprecated for personal inventory reads. Use Destiny2MCP `get_profile`, `get_character` and `search_inventory` with `is:oncharacter`.
+        Deprecated for personal inventory reads. Use Destiny2MCP `get_profile`, `get_character` and `search_inventory` with `is:oncharacter -is:equipped` for carried gear.
         Existing snapshot clients remain supported. See the [migration guide](https://github.com/rbarrimond/the-rob-vault-app/blob/master/docs/inventory-migration.md).
 
         Returns the user's Destiny 2 character equipment. If the client sends an `Accept-Encoding: gzip` header or sets the `compress=true` query parameter, the response will be gzip-compressed and include a `Content-Encoding: gzip` header.
