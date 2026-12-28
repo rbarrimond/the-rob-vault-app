@@ -6,10 +6,10 @@ Base each gear recommendation on available evidence. Identify the character or v
 
 | Need | Where to look |
 | --- | --- |
-| Owned items and current rolls | Use the connected Destiny2MCP inventory tools when available. For this repository’s Vault HTTP interface, use the raw and decoded inventory operations below. Identify cached results as snapshots. |
+| Owned items and current rolls | Use the [Destiny2MCP read workflow](inventory-migration.md). If it is unavailable, report the gap. Do not silently substitute a cached snapshot. |
 | Possible weapon rolls, perks and sockets | Use [Banshee](banshee.md). Pass the result’s `weapon_hash` as `weaponHash`. Match a definition to an owned item by hash and verify equipped plugs on the instance. Several releases can share a name. |
 | Installed weapon stats | Match Destiny2MCP inventory and details by exact instance ID. Use [equipped mode](banshee.md#equipped-weapon-reconciliation) with one complete socket list and observed stats. Include weapon level only when verified. Report mismatches and unknowns. Label inferred bonuses and the experimental level prediction separately. |
-| Weapon and armor upgrade materials | Call `getBansheeUpgradeCosts` with the equipment definition as `itemHash`. Match a specific plug and operation. Use Destiny2MCP `get_profile` for unambiguous currency names and `search_inventory` for material stacks. Sum quantities by item hash across pages, counting an omitted single-stack quantity as one. Avoid double counting currency sources. Pass confirmed totals as `inventory` entries with `itemHash` and `quantity`. Leave unknown balances out. Report deficits per option and verify instance eligibility separately. |
+| Weapon and armor upgrade materials | Call `getBansheeUpgradeCosts` with the equipment definition as `itemHash`. Match a specific plug and operation. Use Destiny2MCP `get_profile` for unambiguous currency names and `search_inventory` for material stacks. Sum quantities by item hash across complete, disjoint search results, counting an omitted single-stack quantity as one. Avoid double counting currency sources. Pass confirmed totals as `inventory` entries with `itemHash` and `quantity`. Leave unknown balances out. Report deficits per option and verify instance eligibility separately. |
 | Theoretical weapon stat comparisons | Call `calculateBansheeWeaponStats` for each roll, including each chosen barrel, magazine, perk, mod and masterwork slot explicitly. Compare display values by stat hash within one manifest version. Keep conditional perks separate. |
 | Armor definitions, mods, exotic effects and sets | Use `searchBansheeArmor`, then pass `armor_hash` as `armorHash` to `getBansheeArmorSockets`. Check plug hashes, costs and rules for variants with the same name. Verify actual stats and active set counts against equipped instances. |
 | Manifest definition | Use `GET /api/manifest/item` with integer `hash` and optional definition `type`. |
@@ -19,7 +19,15 @@ Base each gear recommendation on available evidence. Identify the character or v
 
 Consult the [Git OpenAPI specification](../static/openapi.yaml) for Vault HTTP operations. Use the connected tool's schema for MCP calls. A hosted copy of the specification may predate the latest changes. Never display tokens, Function keys or callback HTML in a response.
 
-## Snapshot freshness and paging
+## Personal reads through Destiny2MCP
+
+1. Use `get_profile` for character IDs and `get_character` for each requested character’s power, stats and equipped items.
+2. Use `search_inventory` with `is:invault` or `is:oncharacter -is:equipped` for carried gear. Match `characterId`, not the class name. Check `count` against `total` and [split truncated results](inventory-migration.md#read-workflow) before claiming coverage.
+3. Join `get_item_details` to exact string instance IDs. Keep missing stats and plugs unknown. Restart a Banshee comparison if its manifest version changes.
+
+## Deprecated HTTP snapshots for existing clients
+
+The four inventory GET operations remain available to clients that need their response formats or persistence side effects.
 
 1. For the HTTP flow, first request `GET /api/vault` or `GET /api/characters`. Vault returns an array. Characters returns a map keyed by character ID. The [assistant](../VaultSentinelPlatform/vault/assistant.py) compares Blob modification times with the profile's `dateLastPlayed` or fallback `lastModified`. This is a freshness proxy. It cannot establish the time of the last inventory change.
 2. Use the corresponding `/decoded` route for named items. Decoding requires a raw snapshot and can return 404 if it is missing. `forceRefresh=true` bypasses the decoded cache and rebuilds from the stored raw blob. It does not fetch a new raw inventory. A forced or full unpaged rebuild can persist the entire decoded set even if the response is paged.

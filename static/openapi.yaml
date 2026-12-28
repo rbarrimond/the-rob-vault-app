@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Destiny Vault Assistant API
-  version: 3.0.0
+  version: 3.1.0
   description: |
     Vault HTTP operations. Banshee uses native MCP and Entra OAuth separately.
     Generated clients for v2 must update the inventory response types.
@@ -106,7 +106,11 @@ paths:
     get:
       summary: Get Destiny 2 vault inventory
       operationId: getVaultInventory
+      deprecated: true
       description: |
+        Deprecated for personal inventory reads. Use Destiny2MCP `search_inventory` with `is:invault`.
+        Existing snapshot clients remain supported. See the [migration guide](https://github.com/rbarrimond/the-rob-vault-app/blob/master/docs/inventory-migration.md).
+
         Returns the user's Destiny 2 vault inventory. If the client sends an `Accept-Encoding: gzip` header or sets the `compress=true` query parameter, the response will be gzip-compressed and include a `Content-Encoding: gzip` header.
       parameters:
         - in: query
@@ -152,7 +156,11 @@ paths:
     get:
       summary: Decode Destiny 2 vault inventory
       operationId: decodeVaultInventory
+      deprecated: true
       description: |
+        Deprecated for personal inventory reads. Use Destiny2MCP `search_inventory` with `is:invault` and `get_item_details` by instance ID.
+        Existing snapshot clients remain supported. See the [migration guide](https://github.com/rbarrimond/the-rob-vault-app/blob/master/docs/inventory-migration.md).
+
         Returns the decoded Destiny 2 vault inventory. If the client sends an `Accept-Encoding: gzip` header or sets the `compress=true` query parameter, the response will be gzip-compressed and include a `Content-Encoding: gzip` header.
       parameters:
         - in: query
@@ -212,7 +220,11 @@ paths:
     get:
       summary: Get Destiny 2 character equipment
       operationId: getCharacterEquipment
+      deprecated: true
       description: |
+        Deprecated for personal inventory reads. Use Destiny2MCP `get_profile`, `get_character` and `search_inventory` with `is:oncharacter -is:equipped` for carried gear.
+        Existing snapshot clients remain supported. See the [migration guide](https://github.com/rbarrimond/the-rob-vault-app/blob/master/docs/inventory-migration.md).
+
         Returns the user's Destiny 2 character equipment. If the client sends an `Accept-Encoding: gzip` header or sets the `compress=true` query parameter, the response will be gzip-compressed and include a `Content-Encoding: gzip` header.
       parameters:
         - in: query
@@ -255,7 +267,11 @@ paths:
     get:
       summary: Decode Destiny 2 character equipment
       operationId: decodeCharacterEquipment
+      deprecated: true
       description: |
+        Deprecated for personal inventory reads. Use Destiny2MCP `get_profile`, `get_character`, `search_inventory` and `get_item_details` by instance ID.
+        Existing snapshot clients remain supported. See the [migration guide](https://github.com/rbarrimond/the-rob-vault-app/blob/master/docs/inventory-migration.md).
+
         Returns an array of decoded characters. A cache hit can return the entire list without applying item pagination. If the client sends an `Accept-Encoding: gzip` header or sets the `compress=true` query parameter, the response will be gzip-compressed and include a `Content-Encoding: gzip` header.
       parameters:
         - in: query

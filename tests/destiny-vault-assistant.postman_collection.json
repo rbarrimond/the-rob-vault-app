@@ -254,7 +254,7 @@
       "name": "Inventory",
       "item": [
         {
-          "name": "Get Vault Inventory",
+          "name": "[Deprecated] Get Vault Inventory",
           "request": {
             "method": "GET",
             "header": [
@@ -268,7 +268,7 @@
           }
         },
         {
-          "name": "Get Decoded Vault Inventory",
+          "name": "[Deprecated] Get Decoded Vault Inventory",
           "request": {
             "method": "GET",
             "header": [
@@ -282,7 +282,7 @@
           }
         },
         {
-          "name": "Get Character Equipment",
+          "name": "[Deprecated] Get Character Equipment",
           "request": {
             "method": "GET",
             "header": [
@@ -296,7 +296,7 @@
           }
         },
         {
-          "name": "Get Decoded Character Equipment",
+          "name": "[Deprecated] Get Decoded Character Equipment",
           "request": {
             "method": "GET",
             "header": [
