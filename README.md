@@ -1,10 +1,11 @@
 # The R.oB. Vault App
 
-One Python Azure Function App hosts two Destiny 2 interfaces. Choose the interface by the question you want to answer.
+Use Destiny2MCP for personal inventory and character reads. The Python Function App continues to host Banshee and the compatibility API. [Migration guide and comparison checks](docs/inventory-migration.md).
 
 | Question | Interface | Access |
 | --- | --- | --- |
-| Which items are in the vault or on a character? | [Vault Sentinel HTTP API](static/openapi.yaml) under `/api` | A stored Bungie session for personal inventory and a Function key for protected routes |
+| Which items are in the vault or on a character? | Destiny2MCP `search_inventory`, `get_profile`, `get_character` and `get_item_details` | Destiny2MCP’s Bungie session |
+| Does an existing client require raw or decoded HTTP snapshots? | [Vault Sentinel HTTP API](static/openapi.yaml) under `/api` | A stored Bungie session for personal inventory and a Function key for protected routes |
 | Which weapons roll a perk pair, and which armor supports a mod or set bonus? | [Banshee](docs/banshee.md) at `/api/banshee/mcp` | Native Streamable HTTP MCP with delegated Microsoft Entra OAuth and `manifest.read` |
 
 Banshee uses the English Bungie manifest directly. It needs neither APIM nor a player's Bungie session. A possible roll says nothing about what a player owns. See the [assistant instructions](docs/vault-sentinel-instructions.md) for choosing tools, interpreting snapshots and evaluating gear.
@@ -23,7 +24,7 @@ cp -n local.settings.example.json local.settings.json
 
 For a local host without SQL or Azure OpenAI, remove the example `AZURE_SQL_*` and `AZURE_OPENAI_*` placeholders from the local copy. Use development storage for `AzureWebJobsStorage` and `AZURE_STORAGE_CONNECTION_STRING`. For Azurite, start it separately and set both to `UseDevelopmentStorage=true`. Set `VAULT_REFRESH_INTERVAL_MINUTES` to `-1` to disable the refresh timer during local work. Keep credentials in ignored local settings. The SQL connectivity script under `tests/` reads local settings during test collection, so keep production credentials out of the test environment.
 
-- For inventory, set `BUNGIE_API_KEY`, `BUNGIE_CLIENT_ID`, `BUNGIE_CLIENT_SECRET` and the registered `BUNGIE_REDIRECT_URI`. The HTML authorization flow exchanges a code at `GET /api/auth` and calls `POST /api/assistant/init`.
+- For legacy snapshots and scheduled refresh, set `BUNGIE_API_KEY`, `BUNGIE_CLIENT_ID`, `BUNGIE_CLIENT_SECRET` and the registered `BUNGIE_REDIRECT_URI`. The HTML authorization flow exchanges a code at `GET /api/auth` and calls `POST /api/assistant/init`.
 - For SQL persistence and the legacy query agent, see [configuration and limitations](docs/db-agent-instructions.md). These are separate from Banshee's SQLite queries.
 - For Banshee, use the [in-process SDK tests and Entra settings](docs/banshee.md). A localhost request cannot satisfy the deployed host check.
 
