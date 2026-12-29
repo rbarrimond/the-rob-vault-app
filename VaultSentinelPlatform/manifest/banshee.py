@@ -377,11 +377,23 @@ WHERE original.plug_hash=:initial AND variant.plug_hash=:plug
 """
 
 _COMPATIBLE = """
-SELECT s.initial_hash,p.identifier,p.plug_name FROM banshee_socket s
-JOIN banshee_plug p ON p.plug_hash=? AND coalesce(p.dummy,0)=0
+SELECT s.initial_hash,p.identifier,p.plug_name,p.dummy FROM banshee_socket s
+JOIN banshee_plug p ON p.plug_hash=?
 JOIN banshee_whitelist w ON w.type_hash=s.type_hash
  AND w.category_hash=p.category_hash AND w.identifier=p.identifier
 WHERE s.item_hash=? AND s.block='entry' AND s.slot=?
+"""
+
+# Weapon Cosmetics (2048875504) can include dummy defaults like Default Ornament.
+# Require explicit socket evidence even when the category whitelist matches.
+_COSMETIC_DEFAULT = """
+SELECT 1 FROM banshee_option o
+JOIN banshee_socket_category c USING(item_hash,block,slot)
+WHERE o.item_hash=? AND o.block='entry' AND o.slot=? AND o.plug_hash=?
+ AND c.socket_category_hash=2048875504 AND o.dummy=1
+ AND o.source IN ('initial','inline','reusable')
+ AND NOT EXISTS (SELECT 1 FROM banshee_item_perk WHERE item_hash=o.plug_hash)
+LIMIT 1
 """
 
 # Enhancement sockets themselves also carry conditional investments. Their
@@ -407,7 +419,11 @@ def _equipped(cursor, weapon, snapshot):
         row = _selection(cursor, slot, plug)
         category = info["identifier"]
         row.update(category=category, evidence="catalog")
-        if cursor.execute(_ELIGIBLE, (key, slot, plug)).fetchone():
+        if info["dummy"]:
+            if row["investmentStats"] or not cursor.execute(_COSMETIC_DEFAULT, (key, slot, plug)).fetchone():
+                raise InvalidRoll(f"Plug {plug} is incompatible with slot {slot}.")
+            row["evidence"] = "statless_cosmetic"
+        elif cursor.execute(_ELIGIBLE, (key, slot, plug)).fetchone():
             if category == "crafting.plugs.weapons.mods.enhancers" and plug in _ENHANCEMENTS:
                 tier = _ENHANCEMENTS[plug]
         elif category in _MARKERS and not info["plug_name"] and not row["investmentStats"]:

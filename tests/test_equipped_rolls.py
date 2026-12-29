@@ -194,3 +194,40 @@ def test_runtime_effect_on_primary_cannot_confirm_intrinsic(db):
     args["instance"]["stats"]["Stability"] = 100
     with pytest.raises(InvalidRoll, match="Stability calculated 70, observed 100"):
         WeaponStatQuery.parse(args).execute(db)
+
+
+@pytest.fixture
+def ornament(db):
+    # Positive Outlook's slot 10, attached to the small enhanced weapon fixture.
+    db.execute("""INSERT INTO banshee_plug (plug_hash,plug_name,category_hash,identifier,dummy)
+                  VALUES (3854296178,'Default Ornament',1092466115,'weapon_tiering_tier5_skins',1)""")
+    db.execute("INSERT INTO banshee_whitelist VALUES (3250092585,1092466115,'weapon_tiering_tier5_skins')")
+    db.execute("""INSERT INTO banshee_socket (item_hash,block,slot,type_hash,reusable_set)
+                  VALUES (?,'entry',10,3250092585,177)""", (WEAPON,))
+    db.execute("INSERT INTO banshee_pool VALUES (177,0,3854296178,NULL,1)")
+    db.execute("INSERT INTO banshee_socket_category VALUES (?,'entry',10,2048875504,'WEAPON COSMETICS')", (WEAPON,))
+    args = snapshot()
+    args["instance"]["sockets"].append({"socketIndex": 10, "plugHash": 3854296178, "enabled": True})
+    return args
+
+
+def test_default_ornament_is_statless_and_equipped_only(db, ornament):
+    result = WeaponStatQuery.parse(ornament).execute(db)
+    assert result["selections"][-1]["evidence"] == "statless_cosmetic"
+    assert result["displayDeltas"] == dict.fromkeys(DISPLAY, 0)
+    with pytest.raises(InvalidRoll):
+        WeaponStatQuery.parse({"weaponHash": WEAPON, "selections": [
+            {"slot": 10, "plugHash": 3854296178}]}).execute(db)
+
+
+@pytest.mark.parametrize("change", [
+    "DELETE FROM banshee_pool WHERE set_hash=177",
+    "DELETE FROM banshee_socket_category",
+    "DELETE FROM banshee_whitelist WHERE type_hash=3250092585",
+    "INSERT INTO banshee_investment VALUES (3854296178,0,1240592695,1,1)",
+    "INSERT INTO banshee_item_perk (item_hash,perk_index,perk_hash) VALUES (3854296178,0,42)",
+])
+def test_reject_unsupported_dummy(db, ornament, change):
+    db.execute(change)
+    with pytest.raises(InvalidRoll, match="incompatible with slot 10"):
+        WeaponStatQuery.parse(ornament).execute(db)

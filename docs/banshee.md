@@ -118,6 +118,8 @@ Use `mode: "equipped"` for the plugs installed on one item. Keep the default the
 
 ### What the manifest establishes
 
+Equipped mode accepts a dummy plug such as Default Ornament only in a Weapon Cosmetics socket that whitelists its category and lists that plug as initial, inline or reusable. It must have no investments or perk effects. The selection appears as `statless_cosmetic` and contributes no stats. Theoretical mode still rejects dummy plugs.
+
 The instance can have a slot-zero intrinsic absent from that weapon's published options. The calculator checks the slot whitelist, intrinsic name and category, identical nonempty perk sets, a shared plug set including recipe sets, and an enabled, eligible Enhancement plug. The unlisted frame must have a unique unconditional +10 investment whose calculated display agrees with the snapshot. Other unlisted plugs fail except blank, statless masterwork and frame identifier markers. A family match never adds an option to theoretical searches.
 
 For example, Aisha's Care (`3969379530`) lists Heavy Burst `1634975868`. Heavy Burst `3456918063` shares set `884685727` and the same perks. The latter supplies +10 Stability and conditional +2 investments. The calculator uses the installed intrinsic once and excludes the Enhancement socket's own conditional investments.
