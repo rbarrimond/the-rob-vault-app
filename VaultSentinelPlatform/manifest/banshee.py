@@ -191,12 +191,17 @@ WITH inputs(item_hash,base) AS (
              WHEN NOT base AND i.item_hash=:intrinsic AND i.conditional=1 AND i.value=2
               AND EXISTS (SELECT 1 FROM banshee_display d
                           WHERE d.weapon_hash=:weapon AND d.stat_hash=i.stat_hash)
-             THEN 1 ELSE 0 END AS active
+             THEN 1 ELSE 0 END AS active,
+        i.item_hash AS source_hash
  FROM inputs JOIN banshee_investment i USING(item_hash)
 ), totals AS (
  SELECT stat_hash,
         sum(CASE WHEN base AND active THEN value END) AS base_raw,
         sum(CASE WHEN NOT base AND active THEN value ELSE 0 END) AS modifier,
+        max(base) AS has_base,
+        max(CASE WHEN stat_hash=3736848092 AND NOT base AND active THEN EXISTS (
+            SELECT 1 FROM banshee_plug WHERE plug_hash=source_hash AND identifier='guards'
+        ) ELSE 0 END) AS has_guard,
         sum(1-active) AS excluded_count
  FROM investments
  GROUP BY stat_hash
@@ -207,7 +212,9 @@ WITH inputs(item_hash,base) AS (
  SELECT k.stat_hash, json_extract(d.json,'$.displayProperties.name') AS stat_name,
         w.stat_group_hash AS group_hash, b.display_value AS base_display,
         t.base_raw,coalesce(t.modifier,0) AS modifier,coalesce(t.excluded_count,0) AS excluded_count,
-        t.base_raw+t.modifier AS raw_total
+        -- Some swords publish Guard Endurance only on the installed guard.
+        CASE WHEN w.subtype=18 AND t.has_guard AND NOT t.has_base AND b.stat_hash IS NULL
+             THEN t.modifier ELSE t.base_raw+t.modifier END AS raw_total
  FROM keys k JOIN banshee_weapon w ON w.weapon_hash=:weapon
  LEFT JOIN totals t USING(stat_hash)
  LEFT JOIN banshee_display b ON b.weapon_hash=:weapon AND b.stat_hash=k.stat_hash

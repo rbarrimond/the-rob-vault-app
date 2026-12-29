@@ -166,7 +166,7 @@ def test_shared_throttle(monkeypatch):
     table.update_entity.assert_called_once_with(row, etag="version", match_condition=MatchConditions.IfNotModified)
     table.get_entity.side_effect = None
     table.get_entity.return_value = row
-    res = request(bearer=token())
+    res = request("tools/call", bearer=token())
     assert res.status_code == 429 and res.headers["Retry-After"] == "55"
     stale = TableEntity(PartitionKey="banshee", RowKey=USER, Minute=1, Calls=60)
     stale._metadata["etag"] = "old"
@@ -297,3 +297,37 @@ def test_upgrade_input_validation(signed_in, monkeypatch):
                  {"inventory": [{"itemHash": 1, "quantity": -1}]}, {"limit": 201}):
         assert call(signed_in, "getBansheeUpgradeCosts", itemHash=1, **args)["isError"]
     read.assert_not_called()
+
+
+def test_protocol_and_tool_budgets_are_independent(monkeypatch):
+    rows = {}
+
+    def get(partition, key):
+        if key not in rows:
+            raise ResourceNotFoundError()
+        return rows[key]
+
+    def create(data):
+        row = TableEntity(data)
+        row._metadata["etag"] = "version"
+        rows[row["RowKey"]] = row
+
+    table = Mock()
+    table.get_entity.side_effect = get
+    table.create_entity.side_effect = create
+    monkeypatch.setattr(auth, "_table", lambda: table)
+    monkeypatch.setattr(auth, "time", Mock(time=lambda: 125))
+    for _ in range(60):
+        for method in ("initialize", "notifications/initialized", "tools/list", "tools/call"):
+            protocol = auth._is_protocol(json.dumps({"method": method}).encode())
+            assert auth._take(USER, protocol)
+    assert not auth._take(USER)
+    assert not auth._take(USER, True)
+    auth.time.time = lambda: 180
+    assert auth._take(USER)
+    assert auth._take(USER, True)
+
+
+@pytest.mark.parametrize("body", [b"[]", b"bad", b'{"method":[]}', b'{"method":"tools/call"}', b"{}"])
+def test_unknown_or_tool_request_uses_tool_budget(body):
+    assert not auth._is_protocol(body)

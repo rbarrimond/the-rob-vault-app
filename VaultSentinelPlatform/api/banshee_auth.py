@@ -90,8 +90,22 @@ def _table():
     )
 
 
-def _take(user):
-    """A fixed minute per authorized identity across workers, one row per user."""
+def _is_protocol(body):
+    # Unknown or malformed requests use the stricter tool budget.
+    try:
+        message = json.loads(body)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(message, dict) and message.get("method") in (
+        "initialize", "notifications/initialized", "tools/list", "ping",
+    )
+
+
+def _take(user, protocol=False):
+    """A fixed minute per authorized identity across workers, one row per budget."""
+    limit = 180 if protocol else 60
+    if protocol:
+        user += "-protocol"
     table = _table()
     for _ in range(5):
         minute = int(time.time()) // 60
@@ -104,7 +118,7 @@ def _take(user):
             except ResourceExistsError:
                 continue
         count = row["Calls"] if row["Minute"] >= minute else 0
-        if count >= 60:
+        if count >= limit:
             return False
         row["Minute"], row["Calls"] = max(minute, row["Minute"]), count + 1
         try:
@@ -148,7 +162,7 @@ async def serve(req: func.HttpRequest) -> func.HttpResponse:
     if len(req.get_body()) > 65536:
         return func.HttpResponse(status_code=413)
     try:
-        if not await asyncio.to_thread(_take, user.lower()):
+        if not await asyncio.to_thread(_take, user.lower(), _is_protocol(req.get_body())):
             return func.HttpResponse(status_code=429, headers={"Retry-After": str(60 - int(time.time()) % 60)})
     except Exception:
         _LOG.error("Banshee rate control unavailable")

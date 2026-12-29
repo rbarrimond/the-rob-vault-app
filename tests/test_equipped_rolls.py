@@ -231,3 +231,20 @@ def test_reject_unsupported_dummy(db, ornament, change):
     db.execute(change)
     with pytest.raises(InvalidRoll, match="incompatible with slot 10"):
         WeaponStatQuery.parse(ornament).execute(db)
+
+
+@pytest.mark.parametrize("subtype,category,conditional,expected", [
+    (18, "guards", 0, 40), (18, "guards", 1, None),
+    (18, "mods", 0, None), (6, "guards", 0, None),
+])
+def test_guard_endurance_without_published_base(db, subtype, category, conditional, expected):
+    stat = 3736848092
+    db.execute("UPDATE banshee_weapon SET subtype=? WHERE weapon_hash=?", (subtype, WEAPON))
+    db.execute("UPDATE banshee_plug SET identifier=? WHERE plug_hash=?", (category, PLUGS[2]))
+    db.execute("UPDATE banshee_whitelist SET identifier=? WHERE type_hash=302", (category,))
+    db.execute("INSERT INTO banshee_investment VALUES (?,2,?,40,?)", (PLUGS[2], stat, conditional))
+    db.executemany("INSERT INTO banshee_curve VALUES (200,?,?,?)", [(stat, 0, 0), (stat, 100, 100)])
+    result = WeaponStatQuery.parse(snapshot()).execute(db)
+    row = next(s for s in result["stats"] if s["stat_hash"] == stat)
+    assert row["base_raw"] is None
+    assert row["display_value"] == expected
