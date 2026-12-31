@@ -184,11 +184,15 @@ async def call_weapon_tool(name, arguments):
 @_QUERY_SERVER.list_tools()
 async def query_tools():
     return [*await list_tools(),
-            _tool(_SCHEMA, "Inspect the read-only manifest SQL catalog. Use structure with relation for columns.",
+            _tool(_SCHEMA, "Only for custom SQL. Skip schema discovery for dedicated tools. "
+                  "Use structure with relation to check uncertain columns.",
                   {"level": {"type": "string", "enum": ["overview", "structure", "semantics", "examples"]},
                    "relation": {"type": "string", "enum": sorted(sql_worker.RELATIONS)}}, [], paged=False),
             _tool(_QUERY, "One read-only SQLite SELECT or WITH on banshee_* catalog relations. "
-                  "Use for joins, aggregates and rankings when the six dedicated tools are insufficient. "
+                  "Prefer dedicated tools for routine work, even search followed by sockets. "
+                  "Warm SQL can take more server time despite fewer calls or bytes. "
+                  "Use for explicit SQL requests, unsupported questions, or joins, aggregates and rankings "
+                  "that avoid many calls or large results. "
                   "No account data or SQL parameters. Check truncated and manifestVersion.",
                   {"sql": {"type": "string", "minLength": 1, "maxLength": 8192},
                    "limit": {**_PAGE["limit"]}}, ["sql"], paged=False)]

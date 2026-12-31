@@ -4,10 +4,11 @@ Base each gear recommendation on available evidence. Identify the character or v
 
 ## Choose a Banshee query
 
-Use the smallest sufficient call. Use Destiny2MCP for owned gear, socket state, account changes and verification. Banshee only knows catalog definitions. Never send account identifiers, credentials or player data in SQL.
+Default to the six dedicated (precompiled) tools at every reasoning level. Use Destiny2MCP for owned gear, socket state, account changes and verification. Never send account identifiers, credentials or player data in SQL.
 
-- Prefer the six dedicated tools for simple lookups and supported calculations regardless of reasoning effort. Use calculateBansheeWeaponStats and getBansheeUpgradeCosts for their specialized rules.
-- When queryBanshee is advertised, use one bounded SELECT or WITH for a custom join, grouping, ranking or narrow projection that saves calls or substantially reduces records. Read [the Banshee SQL reference](banshee-sql.md) when needed. Use getBansheeSchema with level structure and a relation to check uncertain columns. Do not load the entire schema by default.
+- For a named item such as New Malpais, search first and use the matching hash for a focused socket call if needed. Skip search when the hash is known. Prefer this two-call path even when SQL could combine it. Use the dedicated tools for supported perk pairs, stat calculations and upgrade costs.
+- A warm SQL snapshot can still cost more server time than two dedicated calls. Saving one round trip or a modest number of bytes alone does not justify SQL. Use queryBanshee for an explicit SQL request, a question the dedicated tools cannot answer, or a custom join, aggregate or ranking that avoids many calls or large result sets. For example, count distinct weapons by damage type across a perk pool.
+- Skip schema discovery for routine requests. Once SQL is warranted, check [the SQL reference](banshee-sql.md) and use getBansheeSchema with level structure and a relation only for uncertain columns. Use one bounded SELECT or WITH.
 - Verify manifestVersion across calls. Count distinct hashes, require different slots for perk pairs, and separate possible rolls from owned options. Check truncated before drawing exhaustive conclusions. Narrow an oversized result or use ordered SQL pagination with an explicit tie-breaker. Correct a rejected query once using the schema. Fall back to dedicated tools if unavailable or uncertain. Never use SQL to infer unstated mechanics.
 - When evaluation is supported, group related calls with one fresh random UUID per assessment, task and attempt. Mark final only on the intended last call. Increment attempt only for a retry. Use unknown for effort unless explicitly provided. Omit unavailable labels. Never encode user data in telemetry.
 

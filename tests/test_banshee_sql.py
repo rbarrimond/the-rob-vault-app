@@ -100,7 +100,12 @@ def test_reader_does_not_hold_catalog_lock(cache, monkeypatch):
 def test_scope_and_telemetry(cache, signed_in, caplog):
     caplog.set_level(logging.INFO)
     granted = token(scp="query.read")
-    names = {t["name"] for t in json.loads(request(bearer=granted).get_body())["result"]["tools"]}
+    listed = json.loads(request(bearer=granted).get_body())["result"]["tools"]
+    descriptions = {t["name"]: t["description"] for t in listed}
+    assert "Prefer dedicated tools" in descriptions["queryBanshee"]
+    assert "search followed by sockets" in descriptions["queryBanshee"]
+    assert "Skip schema discovery" in descriptions["getBansheeSchema"]
+    names = descriptions.keys()
     assert len(names) == 8 and {"getBansheeSchema", "queryBanshee"} <= names
     for bearer in (signed_in, token(scp="weapons.read")):
         assert call(bearer, "queryBanshee", sql="SELECT 1")["isError"]
