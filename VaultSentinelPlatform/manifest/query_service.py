@@ -11,6 +11,7 @@ from collections import defaultdict
 from typing import Any, Never, Optional, Sequence
 
 from VaultSentinelPlatform.common.helpers import normalize_item_hash
+from .analytics import Snapshot, SchemaQuery
 from .upgrade_costs import UpgradeCostQuery
 from .banshee import CatalogQuery, WeaponStatQuery, prepare
 from VaultSentinelPlatform.config import BUNGIE_REQUIRED_DEFS
@@ -30,6 +31,7 @@ class ManifestSQLiteQueryService:
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self._banshee_ready = False
+        self._snapshot = None
         self._memo = defaultdict(dict)
         self._small_defs: dict[str, dict[str, dict]] = {}
 
@@ -113,8 +115,17 @@ class ManifestSQLiteQueryService:
                 self._conn.close()
                 self._conn = None
                 self._banshee_ready = False
+                self._snapshot = None
 
-    def query_catalog(self, query: CatalogQuery | WeaponStatQuery | UpgradeCostQuery) -> dict:
+    def analytics_snapshot(self):
+        with self._lock:
+            built = self._snapshot is None
+            if built:
+                self.query_catalog(SchemaQuery())
+                self._snapshot = Snapshot(self._connect())
+            return self._snapshot, built
+
+    def query_catalog(self, query: CatalogQuery | WeaponStatQuery | UpgradeCostQuery | SchemaQuery) -> dict:
         """Install the relational layer on first use for this connection."""
         with self._lock:
             conn = self._connect()

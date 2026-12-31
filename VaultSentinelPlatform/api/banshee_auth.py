@@ -20,6 +20,7 @@ _PATH = "/api/banshee/mcp"
 _METADATA = "/.well-known/oauth-protected-resource" + _PATH
 _SCOPE = "manifest.read"
 _WEAPONS = "weapons.read"
+_QUERY = "query.read"
 
 
 @dataclass(frozen=True)
@@ -64,7 +65,8 @@ def metadata():
     return func.HttpResponse(json.dumps({
         "resource": "https://" + access.host + _PATH,
         "authorization_servers": [access.issuer],
-        "scopes_supported": [access.scope, access.scope.rsplit("/", 1)[0] + "/" + _WEAPONS],
+        "scopes_supported": [access.scope, access.scope.rsplit("/", 1)[0] + "/" + _WEAPONS,
+                             access.scope.rsplit("/", 1)[0] + "/" + _QUERY],
         "bearer_methods_supported": ["header"],
     }), mimetype="application/json")
 
@@ -155,7 +157,7 @@ async def serve(req: func.HttpRequest) -> func.HttpResponse:
     granted = set(scopes.split()) if isinstance(scopes, str) else set()
     if (not isinstance(user, str) or user.lower() not in access.users or
             not isinstance(client, str) or client.lower() not in access.clients or
-            granted.isdisjoint({_SCOPE, _WEAPONS}) or claims.get("idtyp") == "app"):
+            granted.isdisjoint({_SCOPE, _WEAPONS, _QUERY}) or claims.get("idtyp") == "app"):
         return func.HttpResponse(status_code=403, headers={"WWW-Authenticate": challenge + ', error="insufficient_scope"'})
     if req.method != "POST":
         return func.HttpResponse(status_code=405, headers={"Allow": "POST"})
@@ -169,4 +171,5 @@ async def serve(req: func.HttpRequest) -> func.HttpResponse:
         return func.HttpResponse(status_code=503)
 
     from VaultSentinelPlatform.api.banshee_mcp import handle
-    return await handle(req, access.host, allow_armor=_SCOPE in granted)
+    return await handle(req, access.host, allow_armor=_SCOPE in granted or _QUERY in granted,
+                        allow_query=_QUERY in granted)

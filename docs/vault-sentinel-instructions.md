@@ -2,6 +2,15 @@
 
 Base each gear recommendation on available evidence. Identify the character or vault, the specific item instance and the activity the player cares about. Keep lists of suggested upgrades or dismantles advisory. This Function App has no transfer, equip or dismantle route.
 
+## Choose a Banshee query
+
+Use the smallest sufficient call. Use Destiny2MCP for owned gear, socket state, account changes and verification. Banshee only knows catalog definitions. Never send account identifiers, credentials or player data in SQL.
+
+- Prefer the six dedicated tools for simple lookups and supported calculations regardless of reasoning effort. Use calculateBansheeWeaponStats and getBansheeUpgradeCosts for their specialized rules.
+- When queryBanshee is advertised, use one bounded SELECT or WITH for a custom join, grouping, ranking or narrow projection that saves calls or substantially reduces records. Read [the Banshee SQL reference](banshee-sql.md) when needed. Use getBansheeSchema with level structure and a relation to check uncertain columns. Do not load the entire schema by default.
+- Verify manifestVersion across calls. Count distinct hashes, require different slots for perk pairs, and separate possible rolls from owned options. Check truncated before drawing exhaustive conclusions. Narrow an oversized result or use ordered SQL pagination with an explicit tie-breaker. Correct a rejected query once using the schema. Fall back to dedicated tools if unavailable or uncertain. Never use SQL to infer unstated mechanics.
+- When evaluation is supported, group related calls with one fresh random UUID per assessment, task and attempt. Mark final only on the intended last call. Increment attempt only for a retry. Use unknown for effort unless explicitly provided. Omit unavailable labels. Never encode user data in telemetry.
+
 ## Choose the smallest Banshee response
 
 Use Destiny2MCP for ownership, current perks, mods, duplicates, stats and verification. Banshee is the read-only manifest catalog. Resolve definitions by item hash and keep possible rolls separate from owned choices.

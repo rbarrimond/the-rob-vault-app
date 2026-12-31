@@ -11,6 +11,11 @@
 - Updated the Git OpenAPI contract to **3.0.0**. Clients generated against v2 must handle arrays for raw and decoded vault results and decoded characters, and a character-ID map for raw characters. Corrected callback, initialization, health, paging and query documentation. The HTTP handlers and Python package version are unchanged by these documentation corrections.
 - Reconciled the assistant, SQL and Postman examples with the handlers and schema. Postman no longer saves an unused access token. Documented the query prompt packaging, artifact persistence, token refresh and cache limitations. Added a repeatable constitutional sweep to the Copilot instructions.
 
+## Banshee MCP 1.1.0
+
+- Added delegated `query.read` access to getBansheeSchema and bounded, read-only queryBanshee alongside six dedicated tools. Vault Sentinel 0.6.0 chooses by task. Inventory remains in Destiny2MCP.
+- Added [evaluation telemetry, paired checks and rollout guidance](docs/banshee-sql.md). The HTTP API and Python package keep their independent versions.
+
 ## 0.3.0 - 2026-04-04
 
 ### Added in 0.3.0

@@ -46,7 +46,7 @@ SELECT m.value AS armor_hash,d.id & 4294967295 AS set_hash,
 FROM main.DestinyEquipableItemSetDefinition d, json_each(d.json,'$.setItems') m;
 CREATE INDEX temp.bm_id ON banshee_membership(armor_hash,set_hash);
 
-CREATE TEMP VIEW banshee_bonus AS
+CREATE TEMP TABLE banshee_bonus AS
 SELECT d.id & 4294967295 AS set_hash,json_extract(b.value,'$.requiredSetCount') AS pieces,
        json_extract(b.value,'$.sandboxPerkHash') AS perk_hash,
        json_extract(p.json,'$.displayProperties.name') AS perk_name,
@@ -211,19 +211,24 @@ JOIN json_each(b.crafting,'$.materialRequirementHashes') h
 LEFT JOIN banshee_plug p USING(plug_hash)
 WHERE h.value>0;
 
+-- Keep copied catalog views self-contained without copying raw definitions.
+CREATE TEMP TABLE bw_redacted AS
+SELECT id & 4294967295 AS item_hash FROM main.DestinyInventoryItemDefinition
+WHERE json_extract(json,'$.redacted');
+CREATE UNIQUE INDEX temp.bredacted ON bw_redacted(item_hash);
+
 CREATE TEMP VIEW banshee_option AS
 SELECT s.*,p.plug_name,p.plug_kind,p.category_hash,p.identifier,p.dummy,
  p.plug_description,p.energy_cost,p.energy_type_hash,p.insertion_rules,p.enabled_rules,
  CASE WHEN p.plug_hash IS NULL THEN
-      CASE WHEN json_extract(i.json,'$.redacted') THEN 'redacted' ELSE 'missing_plug' END
+      CASE WHEN i.item_hash IS NOT NULL THEN 'redacted' ELSE 'missing_plug' END
       WHEN EXISTS(SELECT 1 FROM banshee_whitelist a WHERE a.type_hash=s.type_hash
                   AND a.category_hash=p.category_hash AND a.identifier=p.identifier) THEN 'listed'
       WHEN s.source='intrinsic' AND p.identifier='dummy_infuse' THEN 'infusion_placeholder'
       WHEN NOT EXISTS(SELECT 1 FROM banshee_whitelist a WHERE a.type_hash=s.type_hash) THEN 'no_whitelist'
       ELSE 'unlisted' END AS category_check
 FROM banshee_source s LEFT JOIN banshee_plug p USING(plug_hash)
-LEFT JOIN main.DestinyInventoryItemDefinition i
- ON p.plug_hash IS NULL AND i.id=((s.plug_hash+2147483648)&4294967295)-2147483648;
+LEFT JOIN bw_redacted i ON p.plug_hash IS NULL AND i.item_hash=s.plug_hash;
 
 -- Only index explicitly rollable, compatible random options. A catalog candidate
 -- is independent of drop availability, unlocks or ownership.

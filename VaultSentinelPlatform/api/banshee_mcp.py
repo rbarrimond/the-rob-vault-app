@@ -1,6 +1,7 @@
-"""Read-only, stateless Banshee MCP server. No SQL or credentials in tool inputs."""
+"""Read-only, stateless Banshee MCP server. Custom catalog SQL requires explicit query.read."""
 import asyncio
 import logging
+import time
 
 import azure.functions as func
 from mcp import types
@@ -8,20 +9,26 @@ from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
 
+from . import banshee_metrics
+from VaultSentinelPlatform.manifest import analytics, sql_worker
 from VaultSentinelPlatform.exceptions import DependencyUnavailableError
 from VaultSentinelPlatform.manifest.upgrade_costs import UpgradeCostQuery
 from VaultSentinelPlatform.manifest.banshee import CatalogQuery, InvalidRoll, WeaponStatQuery
 from VaultSentinelPlatform.manifest.cache import ManifestCache
 
 _LOG = logging.getLogger(__name__)
-_SERVER = Server("banshee")
-_WEAPON_SERVER = Server("banshee")
+_SERVER = Server("banshee", version=sql_worker.VERSION)
+_WEAPON_SERVER = Server("banshee", version=sql_worker.VERSION)
+_QUERY_SERVER = Server("banshee", version=sql_worker.VERSION)
+_SCHEMA = "getBansheeSchema"
+_QUERY = "queryBanshee"
 _COSTS = "getBansheeUpgradeCosts"
 _CALCULATE = "calculateBansheeWeaponStats"
 _SEARCH = "searchBansheeWeapons"
 _SOCKETS = "getBansheeSockets"
 _ARMOR = "searchBansheeArmor"
 _ARMOR_SOCKETS = "getBansheeArmorSockets"
+_KNOWN = (_COSTS, _CALCULATE, _SEARCH, _SOCKETS, _ARMOR, _ARMOR_SOCKETS, _SCHEMA, _QUERY)
 _TEXT = {"type": "string", "minLength": 1, "maxLength": 128}
 _HASH = {"type": "integer", "minimum": 1, "maximum": 4294967295}
 _SLOT = {"type": "integer", "minimum": 0, "maximum": 65535}
@@ -50,6 +57,7 @@ _PAGE = {
 
 
 def _tool(name, description, fields, required, *, paged=True):
+    fields = {**fields, "evaluation": banshee_metrics.EVALUATION}
     if paged:
         description += " Use nextOffset for the next page. Restart if manifestVersion changes."
         fields = {**fields, **_PAGE}
@@ -126,6 +134,7 @@ def _error(message):
 
 @_SERVER.call_tool()
 async def call_tool(name, arguments):
+    arguments = {k: v for k, v in arguments.items() if k != "evaluation"}
     if name not in (_SEARCH, _SOCKETS, _ARMOR, _ARMOR_SOCKETS, _CALCULATE, _COSTS):
         return _error("Unknown Banshee tool.")
     try:
@@ -172,10 +181,40 @@ async def call_weapon_tool(name, arguments):
     return await call_tool(name, arguments)
 
 
-async def handle(req: func.HttpRequest, host: str, *, allow_armor: bool) -> func.HttpResponse:
+@_QUERY_SERVER.list_tools()
+async def query_tools():
+    return [*await list_tools(),
+            _tool(_SCHEMA, "Inspect the read-only manifest SQL catalog. Use structure with relation for columns.",
+                  {"level": {"type": "string", "enum": ["overview", "structure", "semantics", "examples"]},
+                   "relation": {"type": "string", "enum": sorted(sql_worker.RELATIONS)}}, [], paged=False),
+            _tool(_QUERY, "One read-only SQLite SELECT or WITH on banshee_* catalog relations. "
+                  "Use for joins, aggregates and rankings when the six dedicated tools are insufficient. "
+                  "No account data or SQL parameters. Check truncated and manifestVersion.",
+                  {"sql": {"type": "string", "minLength": 1, "maxLength": 8192},
+                   "limit": {**_PAGE["limit"]}}, ["sql"], paged=False)]
+
+
+@_QUERY_SERVER.call_tool()
+async def call_query_tool(name, arguments):
+    if name not in (_QUERY, _SCHEMA):
+        return await call_tool(name, arguments)
+    args = {k: v for k, v in arguments.items() if k != "evaluation"}
+    try:
+        if name == _SCHEMA:
+            return await asyncio.to_thread(_read, analytics.SchemaQuery(**args))
+        return await asyncio.to_thread(lambda: analytics.query(ManifestCache.instance(), **args))
+    except analytics.QueryError as exc:
+        return _error(str(exc))
+    except Exception:
+        _LOG.error("Banshee analytical reader failed")
+        return _error(analytics.ERRORS["unavailable"])
+
+
+async def handle(req: func.HttpRequest, host: str, *, allow_armor: bool, allow_query: bool = False) -> func.HttpResponse:
     # Functions has no persistent ASGI lifespan. Each invocation owns its task group.
+    server = _QUERY_SERVER if allow_query else _SERVER
     manager = StreamableHTTPSessionManager(
-        app=_SERVER if allow_armor else _WEAPON_SERVER, stateless=True, json_response=True, max_request_body_size=65536,
+        app=server if allow_armor else _WEAPON_SERVER, stateless=True, json_response=True, max_request_body_size=65536,
         security_settings=TransportSecuritySettings(
             allowed_hosts=[host, host + ":443"], allowed_origins=["https://" + host]),
     )
@@ -185,5 +224,11 @@ async def handle(req: func.HttpRequest, host: str, *, allow_armor: bool) -> func
     }}
     request = func.HttpRequest("POST", f"https://{host}/api/banshee/mcp",
                                headers=headers, body=req.get_body())
-    async with manager.run():
-        return await func.AsgiMiddleware(manager.handle_request).handle_async(request)
+    started = time.monotonic()
+    response = None
+    try:
+        async with manager.run():
+            response = await func.AsgiMiddleware(manager.handle_request).handle_async(request)
+            return response
+    finally:
+        banshee_metrics.record(request.get_body(), response, started, _KNOWN)

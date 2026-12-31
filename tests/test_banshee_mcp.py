@@ -61,7 +61,7 @@ def request(method="tools/list", params=None, bearer=None, verb="POST", headers=
 
 def test_discovery_and_challenge():
     assert json.loads(function_app.banshee_resource_metadata(None).get_body()) == {
-        "resource": URL, "authorization_servers": [ISSUER], "scopes_supported": [SCOPE, SCOPE.replace("manifest.read", "weapons.read")],
+        "resource": URL, "authorization_servers": [ISSUER], "scopes_supported": [SCOPE, SCOPE.replace("manifest.read", "weapons.read"), SCOPE.replace("manifest.read", "query.read")],
         "bearer_methods_supported": ["header"],
     }
     res = request(headers={"x-functions-key": "unused", "x-banshee-gateway": "unused"})

@@ -34,7 +34,7 @@ SQL
 
 ## Connect to Banshee
 
-The Vault Function App hosts a native, stateless Streamable HTTP server at `https://<function-host>/api/banshee/mcp`. The official Python MCP SDK handles the protocol. The worker calls `CatalogQuery.parse` and the in-process manifest cache directly. There is no APIM hop or separate catalog API. The worker can contact Entra for signing keys, Azure Storage for throttling and Blob data, and Bungie for manifest refresh. No tool accepts SQL or requires a Bungie user session.
+The Vault Function App hosts a native, stateless Streamable HTTP server at `https://<function-host>/api/banshee/mcp`. The official Python MCP SDK handles the protocol. The worker calls `CatalogQuery.parse` and the in-process manifest cache directly. There is no APIM hop or separate catalog API. The worker can contact Entra for signing keys, Azure Storage for throttling and Blob data, and Bungie for manifest refresh. Only queryBanshee accepts SQL. See [the hybrid interface and telemetry](banshee-sql.md). No tool requires a Bungie user session.
 
 Use the [Terraform configuration](https://github.com/rbarrimond/azure-infra/blob/main/banshee.tf) and [Entra module](https://github.com/rbarrimond/azure-infra/blob/main/modules/banshee/main.tf). Set `banshee_access` to the approved user object IDs and OAuth client application IDs. A null value disables provisioning. Read `terraform output -json banshee` in the configured environment for `url`, `metadata`, `audience`, `authority` and `scope`.
 
@@ -52,13 +52,13 @@ The Functions host has an empty HTTP route prefix to serve discovery at the orig
 
 - Public discovery is available at `/.well-known/oauth-protected-resource/api/banshee/mcp` and the root fallback `/.well-known/oauth-protected-resource`.
 - Missing or invalid access settings, including a missing table name, disable both metadata and MCP routes with 404. On the MCP route an unexpected Host returns 421 and a disallowed Origin returns 403. A missing storage connection can still allow discovery but prevents rate control.
-- A missing or invalid token returns 401. The challenge points to the path-specific discovery document. The worker checks RS256 against the configured tenant's Entra signing keys, issuer, audience, v2 token lifetime and tenant. It requires either delegated scope (`manifest.read` or `weapons.read`), a permitted client (`azp`) and user (`oid`). Insufficient access returns 403.
+- A missing or invalid token returns 401. The challenge points to the path-specific discovery document. The worker checks RS256 against the configured tenant's Entra signing keys, issuer, audience, v2 token lifetime and tenant. It requires a delegated scope (`manifest.read`, `weapons.read` or `query.read`), a permitted client (`azp`) and user (`oid`). Insufficient access returns 403.
 - Use POST with JSON and accept both JSON and event streams. Responses use JSON. There is no persistent SSE session. Authenticated GET and DELETE return 405. POST bodies over 64 KiB return 413. Browser origins must match the server origin. Native clients may omit Origin.
 - Each authorized user has 60 tool requests per UTC minute across workers. MCP setup and discovery (`initialize`, `notifications/initialized`, `tools/list`, `ping`) share a separate allowance of 180 POSTs per minute. Other requests use the tool budget. An Azure Table stores the minute and count per user and budget. Conditional updates protect concurrent requests. A full window or repeated contention returns 429 with Retry-After. An unavailable counter store or signing-key connection failure returns 503. No client IP headers are trusted.
 
 ## Permission levels
 
-Request only `weapons.read` for weapon search, socket inspection and stat calculations. The server hides armor tools and the combined upgrade tool and rejects direct calls to them for these tokens. Request `manifest.read` for all six tools. A token carrying both scopes gets full catalog access. Discovery lists both scopes, while the default challenge requests the full catalog.
+Request only `weapons.read` for weapon search, socket inspection and stat calculations. The server hides armor tools and the combined upgrade tool and rejects direct calls to them for these tokens. Request `manifest.read` for all six tools. Request `query.read` for all six plus getBansheeSchema and queryBanshee. The most capable scope wins. Discovery lists all three scopes, while the default challenge requests the full catalog.
 
 ## Socket response detail
 
@@ -85,7 +85,7 @@ Detail controls fields. Filters control scope. Limit and offset control page siz
 | `getBansheeSockets` | Required integer `weaponHash` (1–4294967295). Optional zero-based `slot` (0–65535), exact `plug` and `source` (initial, intrinsic, inline, random or reusable). |
 | `searchBansheeArmor` | Optional `name` substring and exact `className`, `slotName` (e.g. Gauntlets), `tier`, `setName`, `archetype` (rollable random option). |
 | `getBansheeArmorSockets` | Pass `armor_hash` as integer `armorHash`. Same optional filters as weapon sockets. Both socket tools also accept an exact plug category identifier via `category`. |
-| `getBansheeUpgradeCosts` | Requires `manifest.read`. Pass a weapon or armor definition as `itemHash`. Filter by `operation` (insertion or crafting), `slot` and `plugHash`. Optional `inventory` accepts up to 128 distinct material totals. |
+| `getBansheeUpgradeCosts` | Requires `manifest.read` or `query.read`. Pass a weapon or armor definition as `itemHash`. Filter by `operation` (insertion or crafting), `slot` and `plugHash`. Optional `inventory` accepts up to 128 distinct material totals. |
 
 ### Material requirements
 
@@ -163,6 +163,6 @@ For stronger evidence, compare the same regular weapon at levels 19 and 20 with 
 
 ## Validation and rollback
 
-Run `python -m pytest tests` and `python -m admin.check_banshee "$manifest"`. The SDK client test exercises initialization, tool listing and all six tools against SQLite in process using local signing keys. The manifest check independently expands the input JSON and checks every source row, position and perk reference.
+Run `python -m pytest tests` and `python -m admin.check_banshee "$manifest"`. The SDK client test exercises initialization, tool listing and the six dedicated tools against SQLite in process using local signing keys. The manifest check independently expands the input JSON and checks every source row, position and perk reference.
 
 After deployment check OAuth and reconnect in the actual client. Verify the existing health check, Bungie callback, key-protected Vault APIs and timer separately. Check cold initialization time and peak memory during a manifest refresh. To roll back, disable the connector and restore the previous Function App package including its matching host.json. Restore the matching worker scope and client grant as described in the infrastructure migration guide.

@@ -1,0 +1,46 @@
+// Application Insights. Run the let block with ONE report at a time.
+let Calls = materialize(
+    traces
+    | where timestamp >= ago(14d) and operation_Name == "banshee_mcp"
+    | where message contains "BansheeCall "
+    | extend e=parse_json(extract(@"BansheeCall (\{.*\})",1,message))
+    | where tostring(e.version) == "1.1.0"
+    | project timestamp, weight=coalesce(itemCount,1), tool=tostring(e.tool), outcome=tostring(e.outcome),
+              task=tostring(e.task), effort=tostring(e.effort), assessment=tostring(e.assessment),
+              attempt=toint(e.attempt), final=tobool(e.final), bytes=tolong(e.responseBytes),
+              ms=todouble(e.elapsedMs), execution=todouble(e.executionMs), rows=tolong(e.rows),
+              truncated=tobool(e.truncated), more=tobool(e.more), cold=tobool(e.snapshotBuilt),
+              detail=tostring(e.detail), manifest=tostring(e.manifest)
+);
+// A. Per-tool observed distribution and sampling estimate
+Calls
+| summarize observed=count(), estimated=sum(weight), errors=countif(outcome!="ok"),
+            cut=countif(truncated), paged=countif(more), retries=countif(attempt>1),
+            labeled=countif(isnotempty(assessment)), percentiles(ms,50,95,99),
+            percentiles(bytes,50,95), sum(bytes), avg(rows), percentiles(execution,50,95)
+  by tool,detail,cold
+| order by observed desc
+
+// B. SQL rejections, truncation and retries
+Calls
+| where tool=="queryBanshee"
+| summarize observed=count(), retries=countif(attempt>1), cut=countif(truncated)
+  by bin(timestamp,1d),outcome,task,effort
+
+// C. Labeled assessments with a successful final call, excluding known sampling and version changes
+Calls
+| where isnotempty(assessment)
+| summarize n=count(), sql=countif(tool=="queryBanshee"), fixed=countif(tool !in ("queryBanshee","getBansheeSchema")),
+            finals=countif(final and outcome=="ok"), errors=countif(outcome!="ok"), retry=countif(attempt>1),
+            payload=sum(bytes), handlerMs=sum(ms), sampled=max(weight), versions=dcountif(manifest,isnotempty(manifest))
+  by assessment,task,effort
+| where finals==1 and sampled==1 and versions==1
+| extend route=case(sql==0,"dedicated",fixed==0,"SQL","mixed")
+| summarize assessments=count(), avg(n), percentiles(payload,50,95), percentiles(handlerMs,50,95),
+            retried=countif(retry>0), withErrors=countif(errors>0)
+  by task,effort,route
+
+// D. Rate limits are rejected upstream of the MCP handler.
+requests
+| where timestamp >= ago(14d) and name=="banshee_mcp"
+| summarize observed=count(), throttled=countif(resultCode=="429") by bin(timestamp,1d)
