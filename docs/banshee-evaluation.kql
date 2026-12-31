@@ -30,15 +30,15 @@ Calls
 // C. Labeled assessments with a successful final call, excluding known sampling and version changes
 Calls
 | where isnotempty(assessment)
-| summarize n=count(), sql=countif(tool=="queryBanshee"), fixed=countif(tool !in ("queryBanshee","getBansheeSchema")),
-            finals=countif(final and outcome=="ok"), errors=countif(outcome!="ok"), retry=countif(attempt>1),
-            payload=sum(bytes), handlerMs=sum(ms), sampled=max(weight), versions=dcountif(manifest,isnotempty(manifest))
+| summarize n=count(), sqlCount=countif(tool=="queryBanshee"), dedicatedCount=countif(tool !in ("queryBanshee","getBansheeSchema")),
+            finals=countif(final and outcome=="ok"), errors=countif(outcome!="ok"), retryCount=countif(attempt>1),
+            totalBytes=sum(bytes), handlerMs=sum(ms), sampled=max(weight), versions=dcountif(manifest,isnotempty(manifest))
   by assessment,task,effort
 | where finals==1 and sampled==1 and versions==1
-| extend route=case(sql==0,"dedicated",fixed==0,"SQL","mixed")
-| summarize assessments=count(), avg(n), percentiles(payload,50,95), percentiles(handlerMs,50,95),
-            retried=countif(retry>0), withErrors=countif(errors>0)
-  by task,effort,route
+| extend routing=case(sqlCount==0,"dedicated",dedicatedCount==0,"SQL","mixed")
+| summarize assessments=count(), avg(n), percentiles(totalBytes,50,95), percentiles(handlerMs,50,95),
+            retried=countif(retryCount>0), withErrors=countif(errors>0)
+  by task,effort,routing
 
 // D. Rate limits are rejected upstream of the MCP handler.
 requests
