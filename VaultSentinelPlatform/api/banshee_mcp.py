@@ -104,8 +104,13 @@ async def list_tools():
 
 
 def _socket_tool(name, key, description):
-    return _tool(name, description + " Use the hash from search. Slot is zero-based.",
+    return _tool(name, description + " Use the hash from search. Slot is zero-based. "
+                 "Start with detail=summary for plug names and sources. Use analysis for descriptions "
+                 "and effects. Use full for stat modifiers, eligibility rules or source diagnostics. "
+                 "Filter first. Restart offset at zero when changing detail. Catalog only.",
                  {key: _HASH,
+                  "detail": {"type": "string", "enum": ["summary", "analysis", "full"],
+                             "default": "full", "description": "Choose summary unless more evidence is needed."},
                   "slot": _SLOT,
                   "source": {"type": "string", "enum": ["initial", "intrinsic", "inline", "random", "reusable"]},
                   "plug": _TEXT, "category": _TEXT}, [key])

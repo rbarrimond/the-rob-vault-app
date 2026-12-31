@@ -65,7 +65,7 @@ FROM banshee_item_perk WHERE item_hash=? ORDER BY perk_index
 
 # Paginate before resolving the effects of each plug. An unpopulated socket
 # survives the left join when no source or plug filter was supplied.
-_SOCKETS = """
+_SOCKET_FIELDS = """
 SELECT s.block,s.slot,s.type_hash,s.visible,s.plug_sources,s.random_set,s.reusable_set,
        o.source,o.position,o.set_hash,o.can_roll,o.plug_hash,o.plug_name,o.plug_kind,
        o.category_hash,o.identifier,o.dummy,o.category_check,
@@ -76,13 +76,25 @@ SELECT s.block,s.slot,s.type_hash,s.visible,s.plug_sources,s.random_set,s.reusab
        (SELECT json_group_array(json_object('perk_index',p.perk_index,'perk_hash',p.perk_hash,
            'perk_name',p.perk_name,'description',p.description,'visibility',p.visibility,
            'resolved',p.resolved)) FROM banshee_item_perk p WHERE p.item_hash=o.plug_hash) AS effects
+"""
+_SOCKET_FROM = """
 FROM banshee_socket s LEFT JOIN banshee_option o
  ON o.item_hash=:id AND o.item_hash=s.item_hash AND o.block=s.block AND o.slot=s.slot
 WHERE s.item_hash=:id AND (:source IS NULL OR o.source=:source)
  AND (:slot IS NULL OR s.slot=:slot)
  AND (:plug IS NULL OR o.plug_name=:plug COLLATE NOCASE)
  AND (:category IS NULL OR o.identifier=:category COLLATE NOCASE)
+"""
+_SOCKETS = _SOCKET_FIELDS + _SOCKET_FROM + """
 ORDER BY s.block,s.slot,o.source,o.position,o.plug_hash LIMIT :fetch OFFSET :offset
+"""
+
+# Collapse repeated sources before pagination. No rule, stat or category expansion.
+_COMPACT = """
+SELECT s.block,s.slot,o.plug_hash,o.plug_name,json_group_array(DISTINCT o.source) AS sources
+""" + _SOCKET_FROM + """
+GROUP BY s.block,s.slot,o.plug_hash,o.plug_name
+ORDER BY s.block,s.slot,o.plug_hash LIMIT :fetch OFFSET :offset
 """
 
 
@@ -98,9 +110,14 @@ class CatalogQuery:
     item_hash: int | None
     params: dict
     armor: bool
+    detail: str = "full"
 
     @classmethod
     def parse(cls, args: Mapping[str, str], item: str | None = None, *, armor=False) -> CatalogQuery:
+        args = dict(args)
+        detail = args.pop("detail", "full") if item is not None else "full"
+        if detail not in ("summary", "analysis", "full"):
+            raise ValueError("Unknown socket detail.")
         key = None if item is None else _number(item, 1, 0xFFFFFFFF, "item hash")
         if key is not None:
             fields = ("slot", "source", "plug", "category")
@@ -126,7 +143,38 @@ class CatalogQuery:
         params["offset"] = _number(args.get("offset", "0"), 0, 1000000, "offset")
         params["fetch"] = _number(args.get("limit", "50"), 1, 200, "limit") + 1
         params["id"] = key
-        return cls(key, params, armor)
+        return cls(key, params, armor, detail)
+
+    def _compact(self, cursor, kind, item):
+        limit = self.params["fetch"] - 1
+        rows = [dict(row) for row in cursor.execute(_COMPACT, self.params)]
+        result = {
+            "detail": self.detail,
+            kind: dict(item),
+            "rows": rows[:limit],
+            "nextOffset": self.params["offset"] + limit if len(rows) > limit else None,
+        }
+        for row in result["rows"]:
+            row["sources"] = sorted(s for s in json.loads(row["sources"]) if s is not None)
+        if self.detail == "analysis":
+            result[kind + "Effects"] = [dict(r) for r in cursor.execute(_EFFECTS, (self.item_hash,))]
+            if self.armor:
+                result["setBonuses"] = [dict(r) for r in cursor.execute(_SETS, (self.item_hash,))]
+            hashes = sorted({r["plug_hash"] for r in result["rows"] if r["plug_hash"]})
+            evidence = {}
+            for row in cursor.execute("""
+                SELECT h.value AS plug_hash,p.plug_description,e.perk_hash,e.perk_name,
+                       nullif(e.description,p.plug_description) AS description,e.visibility,e.resolved
+                FROM json_each(?) h LEFT JOIN banshee_plug p ON p.plug_hash=h.value
+                LEFT JOIN banshee_item_perk e ON e.item_hash=h.value
+                ORDER BY h.value,e.perk_index""", (json.dumps(hashes),)):
+                effect = dict(row)
+                key = str(effect.pop("plug_hash"))
+                entry = evidence.setdefault(key, {"description": effect.pop("plug_description"), "effects": []})
+                if effect["perk_hash"] is not None:
+                    entry["effects"].append(effect)
+            result["evidence"] = evidence
+        return result
 
     def execute(self, conn: sqlite3.Connection) -> dict:
         cursor = conn.cursor()
@@ -141,6 +189,8 @@ class CatalogQuery:
             item = cursor.execute(lookup, key).fetchone()
             if item is None:
                 raise KeyError("Equipment definition not found.")
+            if self.detail != "full":
+                return self._compact(cursor, kind, item)
             result[kind] = dict(item)
             result[kind + "Effects"] = [dict(r) for r in cursor.execute(_EFFECTS, key)]
             if self.armor:

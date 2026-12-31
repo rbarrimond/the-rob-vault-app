@@ -8,7 +8,7 @@ Use Destiny2MCP for personal inventory and character reads. The Python Function 
 | Does an existing client require raw or decoded HTTP snapshots? | [Vault Sentinel HTTP API](static/openapi.yaml) under `/api` | A stored Bungie session for personal inventory and a Function key for protected routes |
 | Which weapons roll a perk pair, and which armor supports a mod or set bonus? | [Banshee](docs/banshee.md) at `/api/banshee/mcp` | Native Streamable HTTP MCP with delegated Microsoft Entra OAuth and `manifest.read` |
 
-Banshee uses the English Bungie manifest directly. It needs neither APIM nor a player's Bungie session. A possible roll says nothing about what a player owns. See the [assistant instructions](docs/vault-sentinel-instructions.md) for choosing tools, interpreting snapshots and evaluating gear.
+Banshee offers [summary, analysis and full socket responses](docs/banshee.md#socket-response-detail). Banshee uses the English Bungie manifest directly. It needs neither APIM nor a player's Bungie session. A possible roll says nothing about what a player owns. See the [assistant instructions](docs/vault-sentinel-instructions.md) for choosing tools, interpreting snapshots and evaluating gear.
 
 ## Run locally
 

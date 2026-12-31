@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added optional summary and analysis projections to both Banshee socket tools. Omitted detail retains the full contract. Vault Sentinel 0.5.2 chooses detail by question and uses Destiny2MCP for all owned inventory.
+
 - OpenAPI 3.1.0 deprecates the four raw and decoded vault and character GET operations. [Migrate personal reads to Destiny2MCP](docs/inventory-migration.md). Existing handlers, authentication, storage and refresh behavior are unchanged.
 
 - Added Banshee weapon search and socket inspection through native Streamable HTTP MCP on the Vault Function App. Delegated Entra authorization and shared per-user throttling run in the worker. SQLite catalog objects are temporary. The host now declares the existing Vault `/api` paths explicitly so discovery can run at the origin root.

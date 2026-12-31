@@ -60,6 +60,22 @@ The Functions host has an empty HTTP route prefix to serve discovery at the orig
 
 Request only `weapons.read` for weapon search, socket inspection and stat calculations. The server hides armor tools and the combined upgrade tool and rejects direct calls to them for these tokens. Request `manifest.read` for all six tools. A token carrying both scopes gets full catalog access. Discovery lists both scopes, while the default challenge requests the full catalog.
 
+## Socket response detail
+
+Both socket tools accept an optional `detail` argument. The catalog has no owned-inventory cache or profile dependency. Search first if you need a definition hash. If a search answers the question, stop there.
+
+| Detail | When to request it | Returned information |
+| --- | --- | --- |
+| `summary` | Identify a slot or possible plug | Definition and one row per block, slot and plug with distinct sources |
+| `analysis` | Interpret behavior, effects or set thresholds | Summary plus item effects, armor set bonuses where applicable and page-local plug evidence keyed by stringified plug hash |
+| `full` | Inspect eligibility, energy costs, individual source records or stat contributions | Original per-source socket payload including categories, rules and modifiers |
+
+Omitting detail preserves full output for existing callers. Vault Sentinel requests the smallest sufficient detail explicitly. Compact queries group before pagination and skip stat calculations. Sources list the matching evidence after filters. Empty sockets have no sources. A source does not establish compatibility or ownership. In analysis, repeated effect descriptions identical to the plug description become null. Use the plug description in that case. An unresolved effect remains marked unresolved.
+
+For example, to identify New Malpais options use `{"weaponHash":1736135946,"detail":"summary"}`. To explain a known perk go directly to `{"weaponHash":1736135946,"plug":"Suspending Blast","detail":"analysis"}`. For the exact stat contributions of Tactical Mag use `{"weaponHash":1736135946,"plug":"Tactical Mag","detail":"full"}`. Do not automatically issue all three calls.
+
+Detail controls fields. Filters control scope. Limit and offset control page size and position. Start at offset zero when changing detail or filters. Keep manifestVersion stable across pages. A full page is not a complete catalog export. The original per-source field descriptions below apply to full mode.
+
 ## Tool contract
 
 | Tool | Inputs |

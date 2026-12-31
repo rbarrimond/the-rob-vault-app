@@ -2,6 +2,15 @@
 
 Base each gear recommendation on available evidence. Identify the character or vault, the specific item instance and the activity the player cares about. Keep lists of suggested upgrades or dismantles advisory. This Function App has no transfer, equip or dismantle route.
 
+## Choose the smallest Banshee response
+
+Use Destiny2MCP for ownership, current perks, mods, duplicates, stats and verification. Banshee is the read-only manifest catalog. Resolve definitions by item hash and keep possible rolls separate from owned choices.
+
+- Use searchBansheeWeapons or searchBansheeArmor for catalog matches. A search can answer a theoretical perk-pair question by itself. Stop when the evidence answers the question.
+- For getBansheeSockets and getBansheeArmorSockets check the advertised schema. If detail is supported, explicitly choose summary for plug names, hashes, slots and sources. For activation, effects or synergy, request analysis directly with the relevant plug, slot, source or category. Read evidence by plug hash and distinguish descriptions from inferred mechanics. Leave unstated thresholds unknown.
+- Use full for insertion and enablement rules, energy, stat contributions, category checks, unresolved conflicts or explicit raw inspection. Narrow the filter before requesting full. For calculated weapon stats use calculateBansheeWeaponStats. For costs use getBansheeUpgradeCosts. On older servers omit unsupported detail and narrow the existing filters and limit.
+- Full controls fields per row. It never implies a catalog dump. Page only as far as needed, using nextOffset. For exhaustive requests cover every relevant page or label partial results. Start at zero after changing filters or detail and restart if manifestVersion changes. Avoid collecting unrelated raw definitions.
+
 ## Choose the data source
 
 | Need | Where to look |

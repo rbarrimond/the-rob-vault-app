@@ -331,3 +331,13 @@ def test_protocol_and_tool_budgets_are_independent(monkeypatch):
 @pytest.mark.parametrize("body", [b"[]", b"bad", b'{"method":[]}', b'{"method":"tools/call"}', b"{}"])
 def test_unknown_or_tool_request_uses_tool_budget(body):
     assert not auth._is_protocol(body)
+
+
+def test_socket_detail_contract(monkeypatch, signed_in):
+    read = Mock(return_value={"rows": [], "manifestVersion": "fixture", "nextOffset": None})
+    monkeypatch.setattr(mcp, "_read", read)
+    for tool, key in [("getBansheeSockets", "weaponHash"), ("getBansheeArmorSockets", "armorHash")]:
+        for mode in ("summary", "analysis", "full"):
+            assert not call(signed_in, tool, **{key: 1, "detail": mode})["isError"]
+            assert read.call_args.args[0].detail == mode
+        assert call(signed_in, tool, **{key: 1, "detail": "invalid"})["isError"]

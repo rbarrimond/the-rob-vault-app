@@ -319,3 +319,29 @@ def test_variable_and_omitted_requirements(extra, resolved):
     assert row["fullyResolved"] == resolved
     assert row["hasRequiredMaterials"] is (True if resolved else None)
     db.close()
+
+
+def test_socket_detail_projections(service):
+    def read(**args):
+        return service.query_catalog(CatalogQuery.parse(args, str(WEAPON)))
+
+    assert read() == read(detail="full")
+    summary = read(detail="summary")
+    assert "baseStats" not in summary and "evidence" not in summary
+    assert len(json.dumps(summary)) < len(json.dumps(read()))
+    alpha = read(detail="summary", plug="Alpha")["rows"]
+    assert len(alpha) == 1 and alpha[0]["sources"] == ["initial", "inline", "random"]
+    assert read(detail="summary", slot="2")["rows"][0]["sources"] == []
+    first = read(detail="summary", limit="2")
+    assert first["rows"] + read(detail="summary", offset=str(first["nextOffset"]))["rows"] == summary["rows"]
+    analysis = read(detail="analysis", plug="Alpha", source="initial")
+    assert analysis["rows"][0]["sources"] == ["initial"]
+    assert list(analysis["evidence"]) == ["10"]
+    assert analysis["evidence"]["10"]["effects"][0]["description"] == "Details"
+    assert "investmentStats" not in analysis
+    armor = service.query_catalog(CatalogQuery.parse({"detail": "analysis"}, "3000000000", armor=True))
+    assert armor["setBonuses"] and armor["evidence"]["17"]["effects"]
+    with pytest.raises(ValueError):
+        read(detail="unknown")
+    with pytest.raises(ValueError):
+        CatalogQuery.parse({"detail": "summary"})
