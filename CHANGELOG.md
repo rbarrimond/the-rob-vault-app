@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Vault platform 0.4.0: Rahool snapshot schema 2 retains ProfileCurrencies, Characters and CharacterLoadouts from the existing profile request. Added owner-scoped `getRahoolProfile` and exact-hash currency lookup without changing unfiltered inventory counts. Old shared snapshots are refreshed on first read. No game-state writes or new OAuth permissions.
+
 - Vault Sentinel 0.6.1 and Banshee MCP tool descriptions now favor dedicated calls for routine searches and socket lookups, even when one SQL query would save a round trip.
 
 - Added optional summary and analysis projections to both Banshee socket tools. Omitted detail retains the full contract. Vault Sentinel 0.5.2 chooses detail by question and uses Destiny2MCP for all owned inventory.
