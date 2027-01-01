@@ -94,6 +94,8 @@ def _resolve(service, kind, hashes, saved):
                 "itemType": definition.get("itemTypeDisplayName"),
                 "tier": (definition.get("inventory") or {}).get("tierTypeName"),
             }.items() if v}
+        elif kind == "loadoutNames":
+            value = definition.get("name")
         else:
             value = display.get("name")
         # Remember missing definitions until the manifest changes too.
