@@ -218,6 +218,7 @@ async def call_query_tool(name, arguments):
 def _with_inventory(catalog_tools, dispatch):
     server = Server("VaultSentinelMCP", version=sql_worker.VERSION)
     name = "searchRahoolInventory"
+    vendors = "searchRahoolVendors"
 
     @server.list_tools()
     async def tools():
@@ -228,14 +229,21 @@ def _with_inventory(catalog_tools, dispatch):
              "instanceId": _TEXT, "characterId": _TEXT, "snapshot": _TEXT,
              "location": {"type": "string", "enum": ["vault", "profile", "carried", "equipped", "postmaster"]},
              "refresh": {"type": "boolean"}, "details": {"type": "boolean"}, **_PAGE},
-            [], paged=False)]
+            [], paged=False), _tool(
+            vendors, "Character vendor directory. Filter by vendorName or vendorHash for offers, "
+            "or itemHash across all vendors. Pass snapshot with nextOffset. Restart on restart=true.",
+            {"characterId": {"type": "string", "pattern": "^[0-9]{1,20}$"},
+             "vendorName": _TEXT, "vendorHash": {"type": "integer", "minimum": 1},
+             "itemHash": {"type": "integer", "minimum": 1}, "snapshot": _TEXT,
+             "refresh": {"type": "boolean"}, **_PAGE}, ["characterId"], paged=False)]
 
     @server.call_tool()
     async def invoke(tool, arguments):
-        if tool != name:
+        if tool not in (name, vendors):
             return await dispatch(tool, arguments)
         try:
-            return await asyncio.to_thread(rahool.search, **{k: v for k, v in arguments.items() if k != "evaluation"})
+            reader = rahool.vendors if tool == vendors else rahool.search
+            return await asyncio.to_thread(reader, **{k: v for k, v in arguments.items() if k != "evaluation"})
         except Exception:
             _LOG.error("Rahool profile unavailable")
             return _error("Inventory unavailable. Check the linked Bungie session.")

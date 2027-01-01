@@ -14,13 +14,13 @@ _snapshot = None
 _COMPONENTS = "102,200,201,205,300,304,305,310"
 
 
-def download(member):
+def _request(member, path, components):
     manager = BungieSessionManager.instance()
     session = manager.valid_session()
     if str(session["membership_id"]) != member or not session["access_token"]:
         raise ValueError("Linked membership unavailable")
-    url = f"{manager.api_base}/Destiny2/{session['membership_type']}/Profile/{member}/"
-    response = requests.get(url, params={"components": _COMPONENTS},
+    url = f"{manager.api_base}/Destiny2/{session['membership_type']}/Profile/{member}/{path}"
+    response = requests.get(url, params={"components": components},
                             headers={"X-API-Key": manager.api_key,
                                      "Authorization": "Bearer " + session["access_token"]},
                             timeout=manager.timeout)
@@ -29,6 +29,10 @@ def download(member):
     if body["ErrorCode"] != 1:
         raise ValueError("Profile unavailable")
     return body["Response"]
+
+
+def download(member):
+    return _request(member, "", _COMPONENTS)
 
 
 def index(profile, previous):
@@ -89,4 +93,70 @@ def search(itemHash=None, instanceId=None, location=None, characterId=None,
         page = [{k: v for k, v in row.items() if k not in ("stats", "sockets", "reusablePlugs")}
                 for row in page]
     return dict(snapshot=version, ageSeconds=round(time.monotonic()-checked, 2),
+                total=len(hits), rows=page, nextOffset=end if end < len(hits) else None)
+
+
+_vendor_cache = {}
+
+
+def _names(hashes, table):
+    from VaultSentinelPlatform.manifest.cache import ManifestCache
+    definitions = ManifestCache.instance().resolve_many(list(set(hashes)), table)
+    return {str(value["hash"]): value.get("displayProperties", {}).get("name", "")
+            for value in definitions.values()}
+
+
+def _vendor_snapshot(member, character, refresh):
+    key = (member, character)
+    with _lock:
+        cached = _vendor_cache.get(key)
+        if cached and not refresh and time.monotonic() - cached[0] < 30:
+            return cached
+        result = _request(member, f"Character/{character}/Vendors/", "400,402")
+        directory = result["vendors"]["data"]
+        sales = result["sales"]["data"]
+        keys = sorted(directory.keys() | sales.keys(), key=int)
+        names = _names(keys, "DestinyVendorDefinition")
+        entries = []
+        for vendor in keys:
+            info = directory.get(vendor, {})
+            offers = sales.get(vendor, {}).get("saleItems", {})
+            summary = dict(vendorHash=int(vendor), vendorName=names.get(vendor),
+                           enabled=info.get("enabled"), nextRefresh=info.get("nextRefreshDate"),
+                           offerCount=len(offers) if vendor in sales else None)
+            entries.append((summary, [offers[i] for i in sorted(offers, key=int)]))
+        version = hashlib.sha256(json.dumps([member, character, entries], sort_keys=True).encode()).hexdigest()
+        if len(_vendor_cache) >= 3 and key not in _vendor_cache:
+            del _vendor_cache[min(_vendor_cache, key=lambda k: _vendor_cache[k][0])]
+        cached = _vendor_cache[key] = (time.monotonic(), version, entries)
+        return cached
+
+
+def vendors(characterId, vendorName=None, vendorHash=None, itemHash=None,
+            offset=0, limit=50, refresh=False, snapshot=None):
+    checked, version, entries = _vendor_snapshot(os.environ["RAHOOL_MEMBERSHIP_ID"], characterId, refresh)
+    if snapshot and snapshot != version:
+        return {"restart": True, "snapshot": version}
+    hits = []
+    for info, offers in entries:
+        if vendorHash and vendorHash != info["vendorHash"]:
+            continue
+        if vendorName and vendorName.casefold() not in (info["vendorName"] or "").casefold():
+            continue
+        if not (vendorName or vendorHash or itemHash):
+            hits.append(info)
+            continue
+        for offer in offers:
+            if itemHash is None or itemHash == offer["itemHash"]:
+                hits.append({**info, **offer})
+    page = hits[offset:offset + limit]
+    items = [entry for row in page if "itemHash" in row for entry in [row, *row.get("costs", [])]]
+    if items:
+        names = _names([item["itemHash"] for item in items], "DestinyInventoryItemDefinition")
+        for row in page:
+            row["itemName"] = names.get(str(row["itemHash"]))
+            row["costs"] = [dict(cost, itemName=names.get(str(cost["itemHash"])))
+                            for cost in row.get("costs", [])]
+    end = offset + len(page)
+    return dict(characterId=characterId, snapshot=version, ageSeconds=round(time.monotonic()-checked, 2),
                 total=len(hits), rows=page, nextOffset=end if end < len(hits) else None)

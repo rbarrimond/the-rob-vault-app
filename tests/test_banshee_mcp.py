@@ -367,3 +367,33 @@ def test_rahool_owner_and_refresh(signed_in, monkeypatch):
     assert call(bearer, name, refresh=True, snapshot=first["snapshot"])["structuredContent"]["restart"]
     monkeypatch.setenv("RAHOOL_OWNER_OID", CLIENT)
     assert call(bearer, name)["isError"]
+
+
+def test_rahool_vendor_mirror(signed_in, monkeypatch):
+    from VaultSentinelPlatform.vault import rahool
+    monkeypatch.setenv("RAHOOL_MEMBERSHIP_ID", "123")
+    monkeypatch.setenv("RAHOOL_OWNER_OID", USER)
+    monkeypatch.setattr(rahool, "_vendor_cache", {})
+    monkeypatch.setattr(rahool, "_names", lambda hashes, table: {
+        "10": "Master Rahool", "20": "Gear", "30": "Glimmer"})
+    sale = {"itemHash": 20, "saleStatus": 1, "costs": [{"itemHash": 30, "quantity": 50}]}
+    fetch = Mock(return_value={"vendors": {"data": {"10": {"enabled": True}}},
+                               "sales": {"data": {"10": {"saleItems": {"1": sale}},
+                                                  "11": {"saleItems": {"2": sale}}}}})
+    monkeypatch.setattr(rahool, "_request", fetch)
+    tool = "searchRahoolVendors"
+    bearer = token(scp="query.read inventory.read")
+    assert call(signed_in, tool, characterId="1")["isError"]
+    assert call(bearer, tool, characterId="../")["isError"]
+    fetch.assert_not_called()
+    def read(character="1", **args):
+        return call(bearer, tool, characterId=character, **args)["structuredContent"]
+    assert read()["total"] == 2
+    row = read(vendorName="rahool")["rows"][0]
+    assert row["costs"][0]["itemName"] == "Glimmer" and row["saleStatus"] == 1
+    page = read(itemHash=20, limit=1)
+    assert page["total"] == 2 and page["nextOffset"] == 1
+    fetch.assert_called_once_with("123", "Character/1/Vendors/", "400,402")
+    assert read("2", snapshot=page["snapshot"])["restart"]
+    read(refresh=True)
+    assert fetch.call_count == 3
