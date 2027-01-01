@@ -1,4 +1,4 @@
-"""Read-only, stateless Banshee MCP server. Custom catalog SQL requires explicit query.read."""
+"""Stateless Banshee and owner-scoped Rahool MCP tools."""
 import asyncio
 import logging
 import time
@@ -9,8 +9,8 @@ from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
 
-from . import banshee_metrics
-from VaultSentinelPlatform.vault import rahool
+from . import banshee_metrics, rahool_tools
+from VaultSentinelPlatform.vault import operations, rahool
 from VaultSentinelPlatform.manifest import analytics, sql_worker
 from VaultSentinelPlatform.exceptions import DependencyUnavailableError
 from VaultSentinelPlatform.manifest.upgrade_costs import UpgradeCostQuery
@@ -29,7 +29,8 @@ _SEARCH = "searchBansheeWeapons"
 _SOCKETS = "getBansheeSockets"
 _ARMOR = "searchBansheeArmor"
 _ARMOR_SOCKETS = "getBansheeArmorSockets"
-_KNOWN = (_COSTS, _CALCULATE, _SEARCH, _SOCKETS, _ARMOR, _ARMOR_SOCKETS, _SCHEMA, _QUERY)
+_MOVE = "moveAndEquipRahoolItem"
+_KNOWN = (_MOVE, *rahool_tools.ACTIONS, "getRahoolLoadouts", _COSTS, _CALCULATE, _SEARCH, _SOCKETS, _ARMOR, _ARMOR_SOCKETS, _SCHEMA, _QUERY)
 _TEXT = {"type": "string", "minLength": 1, "maxLength": 128}
 _HASH = {"type": "integer", "minimum": 1, "maximum": 4294967295}
 _SLOT = {"type": "integer", "minimum": 0, "maximum": 65535}
@@ -215,18 +216,19 @@ async def call_query_tool(name, arguments):
         return _error(analytics.ERRORS["unavailable"])
 
 
-def _with_inventory(catalog_tools, dispatch):
-    server = Server("VaultSentinelMCP", version=sql_worker.VERSION)
+def _with_inventory(catalog_tools, dispatch, *, allow_write=False):
+    server = Server("VaultSentinelMCP", version="1.2.0")
     name = "searchRahoolInventory"
     vendors = "searchRahoolVendors"
     profile = "getRahoolProfile"
+    loadouts = "getRahoolLoadouts"
 
     @server.list_tools()
     async def tools():
-        return [*await catalog_tools(), _tool(
+        items = [*await catalog_tools(), _tool(
             name, "Owned items by hash, instance or location. Details include stats and socket options "
             "(5 rows max). A currency hash or location=currency also searches cached profile currencies. "
-            "currencyCoverage=false means unknown. Pass snapshot with nextOffset. Restart on restart=true. Refresh after writes.",
+            "currencyCoverage=false means unknown. Pass snapshot with nextOffset. Restart on restart=true. Confirmed Rahool changes appear before the next upstream refresh.",
             {"itemHash": {"type": "integer", "minimum": 1},
              "instanceId": _TEXT, "characterId": _TEXT, "snapshot": _TEXT,
              "location": {"type": "string", "enum": ["vault", "profile", "carried", "equipped", "postmaster", "currency"]},
@@ -245,12 +247,45 @@ def _with_inventory(catalog_tools, dispatch):
              "currencyHash": _HASH, "includeLoadouts": {"type": "boolean"},
              "snapshot": _TEXT, "refresh": {"type": "boolean"}}, [], paged=False)]
 
+        items.append(_tool(loadouts, "Read saved in-game loadouts and their freshness.",
+                           {"characterId": {"type": "string", "pattern": "^[0-9]{1,20}$"},
+                            "refresh": {"type": "boolean"}}, [], paged=False))
+        if allow_write:
+            items.extend(rahool_tools.write_tools())
+            identifier = {"type": "string", "pattern": "^[0-9]{1,20}$"}
+            items.append(types.Tool(
+                name=_MOVE,
+                description="Move a carried item between characters via the vault and equip it. "
+                            "Use a unique operation UUID and reuse it if the request is interrupted.",
+                annotations=types.ToolAnnotations(readOnlyHint=False, destructiveHint=True,
+                                                  idempotentHint=True, openWorldHint=True),
+                inputSchema={"type": "object", "additionalProperties": False,
+                             "required": ["operationId", "instanceId", "sourceCharacterId", "targetCharacterId"],
+                             "properties": {key: identifier for key in
+                                            ("instanceId", "sourceCharacterId", "targetCharacterId")} |
+                             {"operationId": {"type": "string", "pattern":
+                              "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"}}},
+            ))
+        return items
+
     @server.call_tool()
     async def invoke(tool, arguments):
-        if tool not in (name, vendors, profile):
+        if tool == _MOVE or tool in rahool_tools.ACTIONS:
+            if not allow_write:
+                return _error("Tool unavailable with this scope.")
+            try:
+                if tool == _MOVE:
+                    return await asyncio.to_thread(operations.move_and_equip, **arguments)
+                return await asyncio.to_thread(operations.execute, rahool_tools.ACTIONS[tool], **arguments)
+            except operations.MoveUnavailable as exc:
+                return _error(str(exc))
+            except Exception:
+                _LOG.exception("Rahool move unavailable")
+                return _error("Move unavailable. Reuse the same operation ID to check the outcome.")
+        if tool not in (name, vendors, loadouts, profile):
             return await dispatch(tool, arguments)
         try:
-            reader = {name: rahool.search, vendors: rahool.vendors, profile: rahool.profile}[tool]
+            reader = {name: rahool.search, vendors: rahool.vendors, loadouts: rahool.loadouts, profile: rahool.profile}[tool]
             return await asyncio.to_thread(reader, **{k: v for k, v in arguments.items() if k != "evaluation"})
         except Exception:
             _LOG.error("Rahool profile unavailable")
@@ -261,14 +296,18 @@ def _with_inventory(catalog_tools, dispatch):
 
 _INVENTORY = _with_inventory(list_tools, call_tool)
 _INVENTORY_SQL = _with_inventory(query_tools, call_query_tool)
+_WRITE = _with_inventory(list_tools, call_tool, allow_write=True)
+_WRITE_SQL = _with_inventory(query_tools, call_query_tool, allow_write=True)
 
 
 async def handle(req: func.HttpRequest, host: str, *, allow_armor: bool, allow_query: bool = False,
-                 allow_inventory: bool = False) -> func.HttpResponse:
+                 allow_inventory: bool = False, allow_write: bool = False) -> func.HttpResponse:
     # Functions has no persistent ASGI lifespan. Each invocation owns its task group.
     server = _QUERY_SERVER if allow_query else _SERVER
     if allow_inventory:
         server = _INVENTORY_SQL if allow_query else _INVENTORY
+    if allow_inventory and allow_write and allow_armor:
+        server = _WRITE_SQL if allow_query else _WRITE
     manager = StreamableHTTPSessionManager(
         app=server if allow_armor else _WEAPON_SERVER, stateless=True, json_response=True, max_request_body_size=65536,
         security_settings=TransportSecuritySettings(

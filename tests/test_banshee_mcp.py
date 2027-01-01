@@ -513,3 +513,39 @@ def test_rahool_profile_shared_snapshot(signed_in, monkeypatch, rahool_catalog):
     assert unknown["currencies"] is None and unknown["loadouts"] is None
     missing = call(bearer, "searchRahoolInventory", itemHash=30)["structuredContent"]
     assert missing["total"] == 0 and not missing["currencyCoverage"]
+
+
+def test_rahool_move_requires_owner_and_delegated_write_scope(signed_in, monkeypatch):
+    from VaultSentinelPlatform.vault import operations
+
+    monkeypatch.setenv("RAHOOL_MEMBERSHIP_ID", "123")
+    monkeypatch.setenv("RAHOOL_OWNER_OID", USER)
+    monkeypatch.setattr(operations, "enabled", lambda: True)
+    move = Mock(return_value={"status": "accepted"})
+    monkeypatch.setattr(operations, "move_and_equip", move)
+    args = dict(operationId="12345678-1234-1234-1234-123456789abc",
+                instanceId="1", sourceCharacterId="2", targetCharacterId="3")
+    name = "moveAndEquipRahoolItem"
+
+    assert call(token(scp="manifest.read inventory.read"), name, **args)["isError"]
+    writer = token(scp="manifest.read inventory.read inventory.write")
+    assert call(writer, name, **args)["structuredContent"] == {"status": "accepted"}
+    monkeypatch.setenv("RAHOOL_OWNER_OID", CLIENT)
+    assert call(writer, name, **args)["isError"]
+    move.assert_called_once_with(**args)
+
+
+def test_rahool_standalone_write_tool_is_owner_scoped(signed_in, monkeypatch):
+    from VaultSentinelPlatform.vault import operations
+
+    monkeypatch.setenv("RAHOOL_MEMBERSHIP_ID", "123")
+    monkeypatch.setenv("RAHOOL_OWNER_OID", USER)
+    monkeypatch.setattr(operations, "enabled", lambda: True)
+    execute = Mock(return_value={"status": "accepted"})
+    monkeypatch.setattr(operations, "execute", execute)
+    args = dict(operationId="12345678-1234-1234-1234-123456789abc",
+                instanceId="1", characterId="2", locked=True)
+    writer = token(scp="manifest.read inventory.read inventory.write")
+    assert call(token(scp="manifest.read inventory.read"), "setRahoolItemLockState", **args)["isError"]
+    assert call(writer, "setRahoolItemLockState", **args)["structuredContent"] == {"status": "accepted"}
+    execute.assert_called_once_with("lock", **args)

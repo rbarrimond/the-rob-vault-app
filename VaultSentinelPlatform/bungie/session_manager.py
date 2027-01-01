@@ -82,7 +82,11 @@ class BungieSessionManager:
         storage_conn_str: str | None = STORAGE_CONNECTION_STRING,
         table_name: str = TABLE_NAME,
         api_base: str = BUNGIE_API_BASE,
-        timeout: int = REQUEST_TIMEOUT
+        timeout: int = REQUEST_TIMEOUT,
+        client_id: str | None = None,
+        client_secret: str | None = None,
+        redirect_uri: str | None = None,
+        expected_membership: str | None = None,
     ):
         """
         Initialize BungieSessionManager with configuration and dependencies.
@@ -99,6 +103,10 @@ class BungieSessionManager:
         self.table_name = table_name
         self.api_base = api_base
         self.timeout = timeout
+        self.client_id = client_id
+        self.client_secret = client_secret
+        self.redirect_uri = redirect_uri
+        self.expected_membership = expected_membership
         self._token_expiry_margin = 60  # seconds before expiry to refresh
         self._session_cache = None  # In-memory cache for session entity
         self._session_last_checked = None
@@ -201,6 +209,8 @@ class BungieSessionManager:
         try:
             table_client.upsert_entity(entity=entity)
         except AzureError as exc:
+            if self.expected_membership:
+                raise
             logging.warning("[session] Azure Table upsert failed during %s: %s", context, exc, exc_info=True)
 
     def _refresh_cached_entity(self, entity: dict, refresh_token_val: str) -> None:
@@ -208,6 +218,8 @@ class BungieSessionManager:
         try:
             token_data, _ = self.refresh_token(refresh_token_val)
         except (requests.RequestException, DependencyUnavailableError, TypeError, ValueError) as exc:
+            if self.expected_membership:
+                raise
             logging.warning(
                 "[session] Token refresh failed; using cached entity if available: %s",
                 exc,
@@ -258,9 +270,9 @@ class BungieSessionManager:
         payload = {
             "grant_type": "authorization_code",
             "code": code,
-            "client_id": os.environ.get("BUNGIE_CLIENT_ID"),
-            "client_secret": os.environ.get("BUNGIE_CLIENT_SECRET"),
-            "redirect_uri": os.environ.get("BUNGIE_REDIRECT_URI"),
+            "client_id": self.client_id or os.environ.get("BUNGIE_CLIENT_ID"),
+            "client_secret": self.client_secret or os.environ.get("BUNGIE_CLIENT_SECRET"),
+            "redirect_uri": self.redirect_uri or os.environ.get("BUNGIE_REDIRECT_URI"),
         }
         headers = {"Content-Type": "application/x-www-form-urlencoded"}
         response = retry_request(
@@ -283,6 +295,8 @@ class BungieSessionManager:
             )
         except (TypeError, ValueError) as exc:
             logging.warning("[session] Could not parse membership info: %s", exc, exc_info=True)
+        if self.expected_membership and str(membership_id_val) != self.expected_membership:
+            raise ValueError("Linked Bungie membership does not match Rahool")
         # Store in Table Storage
         table_client = self._get_table_client()
         if table_client is not None:
@@ -307,6 +321,8 @@ class BungieSessionManager:
                 table_client.upsert_entity(entity=token_entity)
                 logging.info("[session] Token data stored in table storage for session.")
             except AzureError as exc:
+                if self.expected_membership:
+                    raise
                 logging.warning("[session] Azure Table error on upsert_entity: %s", exc, exc_info=True)
         # Update in-memory cache after token exchange
         self._session_cache = token_entity
@@ -354,8 +370,8 @@ class BungieSessionManager:
         payload = {
             "grant_type": "refresh_token",
             "refresh_token": refresh_token_val,
-            "client_id": os.environ.get("BUNGIE_CLIENT_ID"),
-            "client_secret": os.environ.get("BUNGIE_CLIENT_SECRET"),
+            "client_id": self.client_id or os.environ.get("BUNGIE_CLIENT_ID"),
+            "client_secret": self.client_secret or os.environ.get("BUNGIE_CLIENT_SECRET"),
         }
         headers = {"Content-Type": "application/x-www-form-urlencoded"}
         response = retry_request(
@@ -396,5 +412,9 @@ class BungieSessionManager:
         profile_data = profile_root.get("Response", {})
         if not profile_data.get("destinyMemberships"):
             return None
-        membership = profile_data["destinyMemberships"][0]
+        memberships = profile_data["destinyMemberships"]
+        membership = memberships[0]
+        if self.expected_membership:
+            membership = next((entry for entry in memberships
+                               if str(entry.get("membershipId")) == self.expected_membership), {})
         return membership.get("membershipId", ""), membership.get("membershipType", "1")

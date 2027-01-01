@@ -83,11 +83,13 @@ def shared(member, resource, fetch, *, force=False, period=30, background=False)
             pass
         props = blob.get_blob_properties()
 
+    initial_etag = props.etag
+
     def prepared(properties):
         return properties.size > 0 and properties.metadata.get("schema") == schema
 
     def fresh(properties):
-        if force or not prepared(properties):
+        if (force and properties.etag == initial_etag) or not prepared(properties):
             return False
         if not is_profile:
             return time.time() < float(properties.metadata["expires"])
@@ -145,3 +147,16 @@ def tick(member, fetch):
     # Allow for timer jitter around each 30-second boundary.
     shared(member, "profile", lambda previous: fetch(member, "profile", previous),
            period=interval(idle, playing) - 2, background=True)
+
+
+def read_prepared(member, resource, *, with_checked=False):
+    """Read the existing snapshot without creating a blob or fetching from Bungie."""
+    blob = container().get_blob_client(prefix(member) + "data/" + resource)
+    try:
+        stream = blob.download_blob()
+    except ResourceNotFoundError:
+        return None
+    if stream.properties.metadata.get("schema") != (_PROFILE_SNAPSHOT_SCHEMA if resource == "profile" else _VENDOR_SNAPSHOT_SCHEMA):
+        return None
+    data = json.loads(gzip.decompress(stream.readall()))
+    return (data, float(stream.properties.metadata["checked"])) if with_checked else data

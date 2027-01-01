@@ -15,6 +15,8 @@ from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, Re
 from azure.data.tables import TableClient
 import jwt
 
+from VaultSentinelPlatform.vault import operations
+
 _LOG = logging.getLogger(__name__)
 _PATH = "/api/banshee/mcp"
 _METADATA = "/.well-known/oauth-protected-resource" + _PATH
@@ -67,7 +69,9 @@ def metadata():
         "authorization_servers": [access.issuer],
         "scopes_supported": [access.scope, access.scope.rsplit("/", 1)[0] + "/" + _WEAPONS,
                              access.scope.rsplit("/", 1)[0] + "/" + _QUERY,
-                             access.scope.rsplit("/", 1)[0] + "/inventory.read"],
+                             access.scope.rsplit("/", 1)[0] + "/inventory.read",
+                             *([access.scope.rsplit("/", 1)[0] + "/inventory.write"]
+                               if operations.enabled() else [])],
         "bearer_methods_supported": ["header"],
     }), mimetype="application/json")
 
@@ -172,8 +176,10 @@ async def serve(req: func.HttpRequest) -> func.HttpResponse:
         return func.HttpResponse(status_code=503)
 
     from VaultSentinelPlatform.api.banshee_mcp import handle
+    owner = (user.lower() == os.getenv("RAHOOL_OWNER_OID", "").lower() and
+             os.getenv("RAHOOL_MEMBERSHIP_ID", "").isdigit())
+    can_write = owner and {"inventory.read", "inventory.write"} <= granted and operations.enabled()
     return await handle(req, access.host, allow_armor=_SCOPE in granted or _QUERY in granted,
                         allow_query=_QUERY in granted,
-                        allow_inventory=("inventory.read" in granted and
-                                         user.lower() == os.getenv("RAHOOL_OWNER_OID", "").lower() and
-                                         os.getenv("RAHOOL_MEMBERSHIP_ID", "").isdigit()))
+                        allow_inventory=owner and "inventory.read" in granted,
+                        **({"allow_write": True} if can_write else {}))
