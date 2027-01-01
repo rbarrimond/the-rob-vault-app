@@ -14,11 +14,12 @@ from . import polling
 
 _lock = threading.Lock()
 _snapshot = None
-_COMPONENTS = "102,200,201,204,205,300,304,305,310"
+_COMPONENTS = "102,103,200,201,204,205,206,300,304,305,310"
 _DEFINITION_TABLES = {
     "items": "DestinyInventoryItemDefinition",
     "vendors": "DestinyVendorDefinition",
     "stats": "DestinyStatDefinition",
+    "loadoutNames": "DestinyLoadoutNameDefinition",
 }
 
 
@@ -49,7 +50,12 @@ def _fetch(member, resource, previous):
         rows = _inventory_rows(profile)
         activities = profile.get("characterActivities", {}).get("data") or {}
         metadata = {"playing": any(row.get("currentActivityHash") for row in activities.values())}
+        profile_data = _profile_data(profile)
         hashes = _inventory_hashes(rows)
+        hashes["items"].update(str(row["itemHash"]) for row in profile_data["currencies"] or [])
+        hashes["loadoutNames"] = {str(slot["nameHash"])
+                                  for slots in (profile_data["loadouts"] or {}).values()
+                                  for slot in slots if slot.get("nameHash")}
     else:
         checked = time.time()
         result = _request(member, f"Character/{resource}/Vendors/", "400,402")
@@ -65,6 +71,8 @@ def _fetch(member, resource, previous):
         }
 
     data = {"manifestVersion": manifest_version, "rows": rows, "definitions": definitions}
+    if resource == "profile":
+        data["profile"] = profile_data
     if previous and all(previous.get(key) == value for key, value in data.items()):
         version = previous["snapshot"]
     else:
@@ -109,6 +117,75 @@ def _read(member, resource, refresh, previous=None):
 def poll():
     member = os.environ["RAHOOL_MEMBERSHIP_ID"]
     polling.tick(member, _fetch)
+
+
+def _component(profile, key):
+    """A missing, disabled or redacted component is unknown, not empty."""
+    part = profile.get(key)
+    if not isinstance(part, dict) or part.get("disabled") or part.get("data") is None:
+        return None
+    return part["data"]
+
+
+def _profile_data(profile):
+    currency_data = _component(profile, "profileCurrencies")
+    currencies = None if currency_data is None else [
+        dict(itemHash=item["itemHash"], instanceId=None, location="currency",
+             characterId=None, bucketHash=item.get("bucketHash"),
+             quantity=item["quantity"], state=item.get("state", 0), power=None,
+             stats={}, sockets=[], reusablePlugs={})
+        for item in currency_data["items"]
+    ]
+    character_data = _component(profile, "characters")
+    characters = None if character_data is None else [
+        dict(characterId=character, **{
+            key: value for key, value in state.items()
+            if key in ("classType", "classHash", "raceType", "raceHash",
+                       "genderType", "genderHash", "light", "stats",
+                       "dateLastPlayed", "minutesPlayedTotal", "emblemHash")
+        })
+        for character, state in sorted(character_data.items())
+    ]
+    loadout_data = _component(profile, "characterLoadouts")
+    loadouts = None if loadout_data is None else {
+        character: state["loadouts"] for character, state in sorted(loadout_data.items())
+    }
+    return dict(currencies=currencies, characters=characters, loadouts=loadouts)
+
+
+def profile(characterId=None, currencyHash=None, includeLoadouts=False,
+            refresh=False, snapshot=None):
+    """Read profile components from the exact inventory snapshot; never re-fetch per component."""
+    _, checked, data = _profile_snapshot(refresh)
+    version = data["snapshot"]
+    if snapshot and version != snapshot:
+        return {"restart": True, "snapshot": version}
+    cached = data["profile"]
+    currencies = cached["currencies"]
+    characters = cached["characters"]
+    result = dict(snapshot=version, manifestVersion=data["manifestVersion"],
+                  ageSeconds=round(time.monotonic()-checked, 2),
+                  currencies=None if currencies is None else [
+                      _inventory_row(row, data["definitions"], False) for row in currencies
+                      if currencyHash is None or row["itemHash"] == currencyHash
+                  ],
+                  characters=None if characters is None else [
+                      dict(row, className={0: "Titan", 1: "Hunter", 2: "Warlock"}.get(row.get("classType")))
+                      for row in characters if characterId is None or row["characterId"] == characterId
+                  ])
+    if includeLoadouts:
+        loadouts = cached["loadouts"]
+        names = data["definitions"]["loadoutNames"]
+        result["loadouts"] = None if loadouts is None else {
+            character: [
+                dict(slot, loadoutIndex=index, name=names.get(str(slot.get("nameHash"))),
+                     empty=not any(str(item.get("itemInstanceId") or "0") != "0"
+                                   for item in slot.get("items", [])))
+                for index, slot in enumerate(slots)
+            ] for character, slots in loadouts.items()
+            if characterId is None or character == characterId
+        }
+    return result
 
 
 def _inventory_rows(profile):
@@ -174,8 +251,7 @@ def _inventory_row(row, definitions, details):
     return result
 
 
-def search(itemHash=None, instanceId=None, location=None, characterId=None,
-           offset=0, limit=50, refresh=False, snapshot=None, details=False):
+def _profile_snapshot(refresh):
     global _snapshot
     member = os.environ["RAHOOL_MEMBERSHIP_ID"]
     _touch(member)
@@ -184,18 +260,30 @@ def search(itemHash=None, instanceId=None, location=None, characterId=None,
         if refresh or not current or time.monotonic() - current[1] >= 30:
             data, checked = _read(member, "profile", refresh, current[2] if current else None)
             current = _snapshot = (member, checked, data)
-    _, checked, data = current
+    return current
+
+
+def search(itemHash=None, instanceId=None, location=None, characterId=None,
+           offset=0, limit=50, refresh=False, snapshot=None, details=False):
+    _, checked, data = _profile_snapshot(refresh)
     version = data["snapshot"]
     if snapshot and version != snapshot:
         return {"restart": True, "snapshot": version}
     filters = dict(itemHash=itemHash, instanceId=instanceId, location=location, characterId=characterId)
-    hits = [row for row in data["rows"]
+    currencies = data["profile"]["currencies"]
+    # Keep established inventory totals unchanged. A specific hash or explicit
+    # currency location can additionally address the profile currency component.
+    rows = data["rows"]
+    if location == "currency" or (location is None and itemHash is not None):
+        rows = [*rows, *(currencies or [])]
+    hits = [row for row in rows
             if all(v is None or row[k] == v for k, v in filters.items())]
     end = offset + min(limit, 5 if details else 100)
     page = [_inventory_row(row, data["definitions"], details) for row in hits[offset:end]]
     return dict(snapshot=version, manifestVersion=data["manifestVersion"],
                 ageSeconds=round(time.monotonic()-checked, 2),
-                total=len(hits), rows=page, nextOffset=end if end < len(hits) else None)
+                total=len(hits), rows=page, nextOffset=end if end < len(hits) else None,
+                currencyCoverage=currencies is not None)
 
 
 _vendor_cache = {}
