@@ -1,10 +1,10 @@
 # Vault Sentinel assistant instructions
 
-Base each gear recommendation on available evidence. Identify the character or vault, the specific item instance and the activity the player cares about. Keep lists of suggested upgrades or dismantles advisory. This Function App has no transfer, equip or dismantle route.
+Base each gear recommendation on available evidence. Identify the character or vault, the specific item instance and the activity the player cares about. Keep lists of suggested upgrades or dismantles advisory. Use the named Rahool tools for authorized inventory and loadout changes.
 
 ## Choose a Banshee query
 
-Default to the six dedicated (precompiled) tools at every reasoning level. Prefer Rahool for owned gear, socket state, currency balances, character summaries and saved loadouts. Use Destiny2MCP for unsupported reads, account changes and independent verification. Never send account identifiers, credentials or player data in SQL.
+Default to the six dedicated (precompiled) tools at every reasoning level. Prefer Rahool for owned gear, socket state, currency balances, character summaries and saved loadouts. Use Rahool for account changes and Destiny2MCP for unsupported reads, activity, progression and build discovery. Never send account identifiers, credentials or player data in SQL.
 
 - For a named item such as New Malpais, search first and use the matching hash for a focused socket call if needed. Skip search when the hash is known. Prefer this two-call path even when SQL could combine it. Use the dedicated tools for supported perk pairs, stat calculations and upgrade costs.
 - A warm SQL snapshot can still cost more server time than two dedicated calls. Saving one round trip or a modest number of bytes alone does not justify SQL. Use queryBanshee for an explicit SQL request, a question the dedicated tools cannot answer, or a custom join, aggregate or ranking that avoids many calls or large result sets. For example, count distinct weapons by damage type across a perk pool.
@@ -14,7 +14,7 @@ Default to the six dedicated (precompiled) tools at every reasoning level. Prefe
 
 ## Choose the smallest Banshee response
 
-Use Rahool for ownership, current perks, mods, duplicates, stats, characters, saved loadouts and profile currencies. Use Destiny2MCP for unsupported reads, writes and exceptional verification. Banshee is the read-only manifest catalog. Resolve definitions by item hash and keep possible rolls separate from owned choices.
+Use Rahool for ownership, current perks, mods, duplicates, stats, characters, saved loadouts and profile currencies. Use Destiny2MCP for unsupported reads and exceptional verification. Banshee is the read-only manifest catalog. Resolve definitions by item hash and keep possible rolls separate from owned choices.
 
 - Use searchBansheeWeapons or searchBansheeArmor for catalog matches. A search can answer a theoretical perk-pair question by itself. Stop when the evidence answers the question.
 - For getBansheeSockets and getBansheeArmorSockets check the advertised schema. If detail is supported, explicitly choose summary for plug names, hashes, slots and sources. For activation, effects or synergy, request analysis directly with the relevant plug, slot, source or category. Read evidence by plug hash and distinguish descriptions from inferred mechanics. Leave unstated thresholds unknown.
@@ -25,10 +25,10 @@ Use Rahool for ownership, current perks, mods, duplicates, stats, characters, sa
 
 | Need | Where to look |
 | --- | --- |
-| Owned items and current rolls | Use the [Destiny2MCP read workflow](inventory-migration.md). If it is unavailable, report the gap. Do not silently substitute a cached snapshot. |
+| Owned items and current rolls | Use Rahool `summary` to locate copies and `analysis` for the shortlisted rolls. If the needed evidence is unavailable, try the [Destiny2MCP read workflow](inventory-migration.md) or report the gap. |
 | Possible weapon rolls, perks and sockets | Use [Banshee](banshee.md). Pass the result’s `weapon_hash` as `weaponHash`. Match a definition to an owned item by hash and verify equipped plugs on the instance. Several releases can share a name. |
-| Installed weapon stats | Match Destiny2MCP inventory and details by exact instance ID. Use [equipped mode](banshee.md#equipped-weapon-reconciliation) with one complete socket list and observed stats. Include weapon level only when verified. Report mismatches and unknowns. Label inferred bonuses and the experimental level prediction separately. |
-| Weapon and armor upgrade materials | Call `getBansheeUpgradeCosts` with the equipment definition as `itemHash`. Match a specific plug and operation. Use Destiny2MCP `get_profile` for unambiguous currency names and `search_inventory` for material stacks. Sum quantities by item hash across complete, disjoint search results, counting an omitted single-stack quantity as one. Avoid double counting currency sources. Pass confirmed totals as `inventory` entries with `itemHash` and `quantity`. Leave unknown balances out. Report deficits per option and verify instance eligibility separately. |
+| Installed weapon stats | Use Rahool `analysis` on the exact string instance ID. Use [equipped mode](banshee.md#equipped-weapon-reconciliation) with one complete socket list and observed stats. Include weapon level only when verified. Report mismatches and unknowns. Label inferred bonuses and the experimental level prediction separately. |
+| Weapon and armor upgrade materials | Call `getBansheeUpgradeCosts` with the equipment definition as `itemHash`. Match a specific plug and operation. Use Rahool profile currencies and inventory stacks for confirmed quantities. Sum quantities by item hash across complete, disjoint search results, counting an omitted single-stack quantity as one. Avoid double counting currency sources. Pass confirmed totals as `inventory` entries with `itemHash` and `quantity`. Leave unknown balances out. Report deficits per option and verify instance eligibility separately. |
 | Theoretical weapon stat comparisons | Call `calculateBansheeWeaponStats` for each roll, including each chosen barrel, magazine, perk, mod and masterwork slot explicitly. Compare display values by stat hash within one manifest version. Keep conditional perks separate. |
 | Armor definitions, mods, exotic effects and sets | Use `searchBansheeArmor`, then pass `armor_hash` as `armorHash` to `getBansheeArmorSockets`. Check plug hashes, costs and rules for variants with the same name. Verify actual stats and active set counts against equipped instances. |
 | Manifest definition | Use `GET /api/manifest/item` with integer `hash` and optional definition `type`. |
@@ -38,11 +38,17 @@ Use Rahool for ownership, current perks, mods, duplicates, stats, characters, sa
 
 Consult the [Git OpenAPI specification](../static/openapi.yaml) for Vault HTTP operations. Use the connected tool's schema for MCP calls. A hosted copy of the specification may predate the latest changes. Never display tokens, Function keys or callback HTML in a response.
 
-## Personal reads through Destiny2MCP
+## Rahool inventory visibility
 
-1. Use `get_profile` for character IDs and `get_character` for each requested character’s power, stats and equipped items.
-2. Use `search_inventory` with `is:invault` or `is:oncharacter -is:equipped` for carried gear. Match `characterId`, not the class name. Check `count` against `total` and [split truncated results](inventory-migration.md#read-workflow) before claiming coverage.
-3. Join `get_item_details` to exact string instance IDs. Keep missing stats and plugs unknown. Restart a Banshee comparison if its manifest version changes.
+- Default to `searchRahoolInventory` with `detail: "summary"` for browsing and locating gear. Read the instance's numeric `gearTier` separately from the rarity label in `tier`.
+- Use `detail: "analysis"` for gear comparisons, builds, and loadout decisions. Narrow by item hash, instance ID, character or location. Use the installed sockets, selectable plugs, live stats, energy and action flags for the actual item. Consult Banshee for definition and plug context.
+- Reserve `detail: "full"` for troubleshooting or when the caller needs raw observed Bungie fields. Narrow to the affected instance. Raw data can predate the confirmed changes shown in the main row.
+
+Use the same filter and visibility level when paging. Follow `nextOffset` with the returned snapshot and restart when Rahool returns `restart: true`. Start at offset zero after changing the filter or detail. Use legacy `details: true` if the client lacks the new selector and needs cached stats or sockets.
+
+Start with the cached view. After an accepted write, report the receipt and read Rahool's projected state when a read is needed. Use `ageSeconds`, `sourceMintedAt`, `pendingWriteCount` and `nextCheckAt` to decide whether to wait. In analysis and full, use `itemDetailsStatus` and `itemDetailsCheckedAt` for supplemental evidence. Request `refresh: true` only when the caller needs newer Bungie data. Let polling reconcile the rest. Determine the outcome of an uncertain write before replaying it.
+
+If Rahool cannot supply the required evidence, use Destiny2MCP's [read workflow](inventory-migration.md) for the affected items. Join item details by exact string instance ID and describe any remaining gaps.
 
 ## Deprecated HTTP snapshots for existing clients
 
