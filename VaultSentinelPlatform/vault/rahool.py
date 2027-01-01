@@ -1,4 +1,4 @@
-"""Single-account, worker-local profile mirror. Refresh on demand."""
+"""Single-account, worker-local profile mirror. Shared adaptive polling with local indexes."""
 import os
 import threading
 import time
@@ -7,11 +7,13 @@ import json
 
 import requests
 
+from . import polling
+
 from VaultSentinelPlatform.bungie.session_manager import BungieSessionManager
 
 _lock = threading.Lock()
 _snapshot = None
-_COMPONENTS = "102,200,201,205,300,304,305,310"
+_COMPONENTS = "102,200,201,204,205,300,304,305,310"
 
 
 def _request(member, path, components):
@@ -33,6 +35,34 @@ def _request(member, path, components):
 
 def download(member):
     return _request(member, "", _COMPONENTS)
+
+
+def _fetch(member, resource):
+    if resource == "profile":
+        result = download(member)
+        index(result, {})  # Validate before publishing a shared snapshot.
+    else:
+        result = _request(member, f"Character/{resource}/Vendors/", "400,402")
+        if not all(isinstance(result[key]["data"], dict) for key in ("vendors", "sales")):
+            raise ValueError("Incomplete vendor data")
+    return result
+
+
+def _touch(member):
+    if os.getenv("AZURE_STORAGE_CONNECTION_STRING"):
+        polling.touch(member)
+
+
+def _read(member, resource, refresh):
+    if os.getenv("AZURE_STORAGE_CONNECTION_STRING"):
+        result, checked = polling.shared(member, resource, lambda: _fetch(member, resource), force=refresh)
+        return result, time.monotonic() - max(0, time.time() - checked)
+    return _fetch(member, resource), time.monotonic()
+
+
+def poll():
+    member = os.environ["RAHOOL_MEMBERSHIP_ID"]
+    polling.tick(member, _fetch)
 
 
 def index(profile, previous):
@@ -70,17 +100,19 @@ def search(itemHash=None, instanceId=None, location=None, characterId=None,
            offset=0, limit=50, refresh=False, snapshot=None, details=False):
     global _snapshot
     member = os.environ["RAHOOL_MEMBERSHIP_ID"]
+    _touch(member)
     with _lock:
         current = _snapshot
         if (refresh or not current or current[0] != member or time.monotonic() - current[1] >= 30):
             old = current[3] if current and current[0] == member else {}
-            rows = index(download(member), old)
+            profile, checked = _read(member, "profile", refresh)
+            rows = index(profile, old)
             if current and current[0] == member and rows == old and list(rows) == list(old):
                 version = current[2]
             else:
                 payload = json.dumps(list(rows.values()), sort_keys=True, separators=(",", ":"))
                 version = hashlib.sha256(payload.encode()).hexdigest()
-            current = _snapshot = (member, time.monotonic(), version, rows)
+            current = _snapshot = (member, checked, version, rows)
     _, checked, version, rows = current
     if snapshot and version != snapshot:
         return {"restart": True, "snapshot": version}
@@ -110,9 +142,9 @@ def _vendor_snapshot(member, character, refresh):
     key = (member, character)
     with _lock:
         cached = _vendor_cache.get(key)
-        if cached and not refresh and time.monotonic() - cached[0] < 30:
+        if cached and not refresh and time.time() < cached[3]:
             return cached
-        result = _request(member, f"Character/{character}/Vendors/", "400,402")
+        result, checked = _read(member, character, refresh)
         directory = result["vendors"]["data"]
         sales = result["sales"]["data"]
         keys = sorted(directory.keys() | sales.keys(), key=int)
@@ -128,13 +160,14 @@ def _vendor_snapshot(member, character, refresh):
         version = hashlib.sha256(json.dumps([member, character, entries], sort_keys=True).encode()).hexdigest()
         if len(_vendor_cache) >= 3 and key not in _vendor_cache:
             del _vendor_cache[min(_vendor_cache, key=lambda k: _vendor_cache[k][0])]
-        cached = _vendor_cache[key] = (time.monotonic(), version, entries)
+        fetched = time.time() - (time.monotonic() - checked)
+        cached = _vendor_cache[key] = (checked, version, entries, polling.vendor_expiry(result, fetched))
         return cached
 
 
 def vendors(characterId, vendorName=None, vendorHash=None, itemHash=None,
             offset=0, limit=50, refresh=False, snapshot=None):
-    checked, version, entries = _vendor_snapshot(os.environ["RAHOOL_MEMBERSHIP_ID"], characterId, refresh)
+    checked, version, entries, _ = _vendor_snapshot(os.environ["RAHOOL_MEMBERSHIP_ID"], characterId, refresh)
     if snapshot and snapshot != version:
         return {"restart": True, "snapshot": version}
     hits = []

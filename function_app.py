@@ -60,6 +60,14 @@ else:
 
 app = func.FunctionApp()
 
+if os.getenv("RAHOOL_OWNER_OID") and os.getenv("RAHOOL_MEMBERSHIP_ID", "").isdigit():
+
+    @app.schedule(schedule="*/30 * * * * *", arg_name="timer", run_on_startup=False, use_monitor=False)
+    def refresh_rahool(timer: func.TimerRequest) -> None:
+        from VaultSentinelPlatform.vault import rahool
+        rahool.poll()
+
+
 _assistant_state: dict[str, VaultAssistant | None] = {"instance": None}
 _assistant_lock = threading.Lock()
 
