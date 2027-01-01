@@ -46,10 +46,10 @@ def setup_move(monkeypatch):
                                           "access_token": "token"}
     monkeypatch.setattr(operations, "session_manager", lambda member: manager)
     item = dict(instanceId="100", itemHash=42, characterId="1", location="carried", bucketHash=8,
-                state=8, sockets=[{"plugHash": 10}])
+                state=8, stats={}, sockets=[{"plugHash": 10}], reusablePlugs={})
     displaced = dict(instanceId="200", itemHash=43, characterId="2", location="equipped", bucketHash=8)
     data = dict(rows=[item, displaced], characterIds=["1", "2"], snapshot="before",
-                manifestVersion="manifest", definitions={"items": {}},
+                manifestVersion="manifest", definitions={"items": {}, "stats": {}},
                 profile={"currencies": None, "characters": None, "loadouts": {
                     "1": [{"nameHash": 1, "colorHash": 2, "iconHash": 3,
                            "items": [{"itemInstanceId": "100"}]}]}})
@@ -199,3 +199,15 @@ def test_pull_and_subclass_use_same_receipt_path(setup_move, monkeypatch):
     assert [call.args[0].split("/")[-2] for call in post.call_args_list] == ["PullFromPostmaster", "EquipItem"]
     assert rahool.search(instanceId="100")["rows"][0]["location"] == "equipped"
     get.assert_not_called()
+
+
+def test_explicit_detail_respects_post_write_deferral(setup_move, monkeypatch):
+    lookup = Mock()
+    monkeypatch.setattr(rahool, "_supplemental_item", lookup)
+    operations.execute("lock", _OPERATION, characterId="1", instanceId="100", locked=True)
+    result = rahool.search(instanceId="100", detail="full")
+    row = result["rows"][0]
+    assert row["locked"] is True and result["pendingWriteCount"] == 1
+    assert row["itemDetailsStatus"] == "deferred"
+    assert row["raw"]["supplemental"] is None
+    lookup.assert_not_called()

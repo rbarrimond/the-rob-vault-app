@@ -384,24 +384,50 @@ def test_rahool_owner_and_refresh(signed_in, monkeypatch, rahool_catalog):
         {"itemHash": 42, "bucketHash": 138197802, "itemInstanceId": "5678"}]}},
         "characterEquipment": {"data": {}}, "characterInventories": {"data": {}},
         "itemComponents": {k: {"data": {}} for k in ("instances", "stats", "sockets", "reusablePlugs")}}
+    profile["itemComponents"]["instances"]["data"] = {"1234": {
+        "gearTier": 5, "damageType": 7, "quality": 42, "canEquip": True,
+        "energy": {"energyUsed": 10, "energyCapacity": 11, "energyUnused": 1},
+    }}
     profile["itemComponents"]["stats"]["data"]["1234"] = {"stats": {"60": {"value": 42}}}
     profile["itemComponents"]["sockets"]["data"]["1234"] = {"sockets": [{"plugHash": 50}]}
     profile["itemComponents"]["reusablePlugs"]["data"]["1234"] = {
         "plugs": {"0": [{"plugItemHash": 50, "canInsert": True}]}}
     fetch = Mock(return_value=profile)
     monkeypatch.setattr(rahool, "download", fetch)
+    item = Mock(return_value={"perks": {"data": {"perks": [{"perkHash": 55}]}},
+                              "objectives": {"data": {"objectives": [{"progress": 2}]}},
+                              "plugObjectives": None})
+    monkeypatch.setattr(rahool, "_request", item)
     assert call(signed_in, name)["isError"]
     bearer = token(scp="manifest.read inventory.read")
     first = call(bearer, name, limit=1)["structuredContent"]
     assert first["total"] == 2 and first["nextOffset"] == 1
     assert first["manifestVersion"] == "test-manifest"
     assert first["rows"][0]["itemName"] == "Owned Gear"
+    assert first["rows"][0]["gearTier"] == 5
+    assert first["rows"][0]["damageType"] == 7
+    assert first["rows"][0]["energy"] == {"energyUsed": 10, "energyCapacity": 11}
+    assert "stats" not in first["rows"][0] and "raw" not in first["rows"][0]
     detail = call(bearer, name, instanceId="1234", details=True)["structuredContent"]["rows"][0]
+    assert detail["gearTier"] == 5
     assert detail["stats"]["60"]["value"] == 42 and detail["statNames"]["60"] == "Range"
     assert detail["sockets"][0]["plugName"] == "Plug"
     assert detail["reusablePlugs"]["0"][0]["plugName"] == "Plug"
+    item.assert_not_called()
+    analysis = call(bearer, name, instanceId="1234", detail="analysis")["structuredContent"]["rows"][0]
+    assert analysis["canEquip"] is True and analysis["energy"]["energyUnused"] == 1
+    assert analysis["activePerks"] == [{"perkHash": 55}]
+    assert analysis["objectives"] == [{"progress": 2}]
+    assert "raw" not in analysis and analysis["itemDetailsStatus"] == "checked"
+    full = call(bearer, name, instanceId="1234", detail="full")["structuredContent"]["rows"][0]
+    assert full["raw"]["instance"]["quality"] == 42
+    assert full["raw"]["item"]["itemInstanceId"] == "1234"
+    assert full["raw"]["supplemental"]["objectives"]["data"]["objectives"] == [{"progress": 2}]
+    assert item.call_args_list[0].args == ("123", "Item/1234/", rahool._ITEM_COMPONENTS)
+    assert call(bearer, name, detail="verbose")["isError"]
     second = call(bearer, name, snapshot=first["snapshot"], offset=1)["structuredContent"]
     assert second["rows"][0]["instanceId"] == "5678"
+    assert second["rows"][0]["gearTier"] is None
     fetch.assert_called_once_with("123")
     catalog, service = rahool_catalog
     service.resolve_many.reset_mock()
@@ -481,6 +507,7 @@ def test_rahool_profile_shared_snapshot(signed_in, monkeypatch, rahool_catalog):
     assert currency["rows"][0]["quantity"] == 159653
     assert currency["rows"][0]["itemName"] == "Glimmer"
     assert currency["rows"][0]["location"] == "currency"
+    assert currency["rows"][0]["gearTier"] is None
     default = call(bearer, "searchRahoolInventory")["structuredContent"]
     assert default["total"] == 1  # Existing unfiltered inventory count contract.
     result = call(bearer, "getRahoolProfile", characterId="1", currencyHash=30,

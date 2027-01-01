@@ -25,7 +25,7 @@ def _effect(kind, target, value=None, **fields):
 
 def _location(item, location, character):
     value = {key: item[key] for key in ("instanceId", "itemHash", "bucketHash")}
-    value.update(location=location, characterId=character)
+    value.update(location=location, characterId=character, gearTier=item.get("gearTier"))
     if location == "vault":
         value["bucketHash"] = 138197802
     return _effect("location", item["instanceId"], value)

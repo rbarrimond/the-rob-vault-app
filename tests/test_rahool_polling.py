@@ -44,7 +44,8 @@ def test_timer_only_reads_profile(monkeypatch):
 
 
 
-@pytest.mark.parametrize("old_metadata", [{"checked": "99"}, {"schema": "2", "checked": "99"}])
+@pytest.mark.parametrize("old_metadata", [{"checked": "99"}, {"schema": "2", "checked": "99"},
+                                        {"schema": "3", "checked": "99"}])
 def test_shared_snapshot_migrates_old_blobs_and_reuses_enrichment(monkeypatch, old_metadata):
     monkeypatch.setenv("RAHOOL_OWNER_OID", "test")
     monkeypatch.setattr(polling.time, "time", lambda: 100)
@@ -64,7 +65,7 @@ def test_shared_snapshot_migrates_old_blobs_and_reuses_enrichment(monkeypatch, o
     data = blob.upload_blob.call_args.args[0]
     assert json.loads(gzip.decompress(data)) == payload
     props.metadata = blob.upload_blob.call_args.kwargs["metadata"]
-    assert props.metadata["schema"] == "3"
+    assert props.metadata["schema"] == "4"
     stream = blob.download_blob.return_value
     stream.readall.return_value = data
     stream.properties = props
@@ -98,3 +99,24 @@ def test_forced_refresh_reuses_snapshot_updated_while_waiting(monkeypatch):
     assert polling.shared("1", "profile", fetch, force=True) == (payload, 99)
     fetch.assert_not_called()
     blob.acquire_lease.return_value.release.assert_called_once()
+
+
+def test_shared_item_detail_reuses_recent_read_and_expires_after_a_write(monkeypatch):
+    monkeypatch.setenv("RAHOOL_OWNER_OID", "test")
+    monkeypatch.setattr(polling.time, "time", lambda: 100)
+    client = Mock()
+    monkeypatch.setattr(polling, "container", lambda: client)
+    blob = client.get_blob_client.return_value
+    props = Mock(size=42, metadata={"schema": polling._ITEM_SNAPSHOT_SCHEMA, "checked": "95"})
+    blob.get_blob_properties.return_value = props
+    stream = blob.download_blob.return_value
+    stream.properties = props
+    payload = {"perks": {"data": {"perks": []}}}
+    stream.readall.return_value = gzip.compress(json.dumps(payload).encode())
+    fetch = Mock(return_value=payload)
+
+    assert polling.shared("1", "item-details/99", fetch) == (payload, 95)
+    fetch.assert_not_called()
+    assert polling.shared("1", "item-details/99", fetch, minimum_checked=99) == (payload, 100)
+    fetch.assert_called_once_with(payload)
+    assert blob.set_blob_metadata.call_args.args[0]["checked"] == "100"
