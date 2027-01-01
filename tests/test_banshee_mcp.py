@@ -351,6 +351,11 @@ def rahool_catalog(monkeypatch):
     def resolve(hashes, table):
         names = {"10": "Master Rahool", "20": "Gear", "30": "Glimmer",
                  "42": "Owned Gear", "50": "Plug", "60": "Range", "70": "Strand"}
+        if table == "DestinyLoadoutNameDefinition":
+            return {
+                key: {"name": names[key], "hash": int(key), "index": 7, "redacted": False}
+                for key in hashes if key == "70"
+            }
         return {key: {"displayProperties": {"name": names[key]}} for key in hashes if key in names}
 
     service = Mock()
@@ -488,6 +493,7 @@ def test_rahool_profile_shared_snapshot(signed_in, monkeypatch, rahool_catalog):
     assert result["loadouts"]["1"][0]["loadoutIndex"] == 0
     assert result["loadouts"]["1"][0]["items"][0]["plugItemHashes"] == [50, 0, 42]
     assert result["loadouts"]["1"][1]["empty"]
+    assert result["loadouts"]["1"][1]["name"] is None
     fetch.assert_called_once_with("123", "", rahool._COMPONENTS)
     assert {"103", "200", "206"} <= set(rahool._COMPONENTS.split(","))
 

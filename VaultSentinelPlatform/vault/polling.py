@@ -10,7 +10,9 @@ from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError, Ht
 from azure.storage.blob import ContainerClient
 
 
-_SNAPSHOT_SCHEMA = "2"
+# Profile snapshots from schema 2 may have cached null loadout names.
+_PROFILE_SNAPSHOT_SCHEMA = "3"
+_VENDOR_SNAPSHOT_SCHEMA = "2"
 
 
 def interval(idle, playing):
@@ -69,6 +71,8 @@ def _lease(blob, background):
 
 
 def shared(member, resource, fetch, *, force=False, period=30, background=False):
+    is_profile = resource == "profile"
+    schema = _PROFILE_SNAPSHOT_SCHEMA if is_profile else _VENDOR_SNAPSHOT_SCHEMA
     blob = container().get_blob_client(prefix(member) + "data/" + resource)
     try:
         props = blob.get_blob_properties()
@@ -80,12 +84,12 @@ def shared(member, resource, fetch, *, force=False, period=30, background=False)
         props = blob.get_blob_properties()
 
     def prepared(properties):
-        return properties.size > 0 and properties.metadata.get("schema") == _SNAPSHOT_SCHEMA
+        return properties.size > 0 and properties.metadata.get("schema") == schema
 
     def fresh(properties):
         if force or not prepared(properties):
             return False
-        if resource != "profile":
+        if not is_profile:
             return time.time() < float(properties.metadata["expires"])
         return time.time() - float(properties.metadata["checked"]) < period
 
@@ -109,9 +113,9 @@ def shared(member, resource, fetch, *, force=False, period=30, background=False)
         previous = read(lease)[0] if prepared(props) else None
         checked = time.time()
         result = fetch(previous)
-        metadata = {"schema": _SNAPSHOT_SCHEMA, "checked": str(checked),
+        metadata = {"schema": schema, "checked": str(checked),
                     "playing": "1" if result.get("playing") else "0"}
-        if resource != "profile":
+        if not is_profile:
             metadata["expires"] = str(result["expires"])
         if result == previous:
             blob.set_blob_metadata(metadata, lease=lease)
