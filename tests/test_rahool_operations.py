@@ -1,0 +1,201 @@
+from copy import deepcopy
+from unittest.mock import Mock
+
+import pytest
+from azure.core.exceptions import ResourceNotFoundError
+
+from VaultSentinelPlatform.vault import operations, rahool
+
+
+_OPERATION = "12345678-1234-1234-1234-123456789abc"
+
+
+class ReceiptStore:
+    def __init__(self):
+        self.rows = {}
+
+    def get_entity(self, partition, row):
+        if (partition, row) not in self.rows:
+            raise ResourceNotFoundError()
+        return deepcopy(self.rows[partition, row])
+
+    def query_entities(self, query, *, parameters):
+        return [deepcopy(row) for (partition, _), row in self.rows.items()
+                if partition == parameters["partition"]]
+
+    def create_entity(self, row):
+        key = row["PartitionKey"], row["RowKey"]
+        assert key not in self.rows
+        self.rows[key] = deepcopy(row)
+
+    def update_entity(self, row, **options):
+        self.rows[row["PartitionKey"], row["RowKey"]] = deepcopy(row)
+
+
+@pytest.fixture
+def setup_move(monkeypatch):
+    monkeypatch.setenv("RAHOOL_OWNER_OID", "owner")
+    monkeypatch.setenv("RAHOOL_MEMBERSHIP_ID", "99")
+    monkeypatch.setattr(operations, "enabled", lambda: True)
+    store = ReceiptStore()
+    monkeypatch.setattr(operations, "table", lambda: store)
+    monkeypatch.setattr(operations, "_lease", Mock())
+    monkeypatch.setattr(operations.time, "sleep", Mock())
+    manager = Mock(api_base="https://bungie.invalid", api_key="key", timeout=8)
+    manager.valid_session.return_value = {"membership_id": "99", "membership_type": 3,
+                                          "access_token": "token"}
+    monkeypatch.setattr(operations, "session_manager", lambda member: manager)
+    item = dict(instanceId="100", itemHash=42, characterId="1", location="carried", bucketHash=8,
+                state=8, sockets=[{"plugHash": 10}])
+    displaced = dict(instanceId="200", itemHash=43, characterId="2", location="equipped", bucketHash=8)
+    data = dict(rows=[item, displaced], characterIds=["1", "2"], snapshot="before",
+                manifestVersion="manifest", definitions={"items": {}},
+                profile={"currencies": None, "characters": None, "loadouts": {
+                    "1": [{"nameHash": 1, "colorHash": 2, "iconHash": 3,
+                           "items": [{"itemInstanceId": "100"}]}]}})
+    monkeypatch.setattr(operations.polling, "read_prepared", lambda *_, with_checked=False: (data, operations.time.time()) if with_checked else data)
+    monkeypatch.setattr(rahool, "_snapshot", None)
+    monkeypatch.setattr(rahool, "_touch", Mock())
+    monkeypatch.setattr(rahool, "_read", Mock(side_effect=AssertionError("Unexpected profile refresh")))
+    get = Mock(side_effect=AssertionError("Unexpected Bungie GET"))
+    monkeypatch.setattr(operations.requests, "get", get)
+    response = Mock(ok=True, status_code=200, is_redirect=False)
+    response.json.return_value = {"ErrorCode": 1}
+    post = Mock(return_value=response)
+    monkeypatch.setattr(operations.requests, "post", post)
+    return store, post, get
+
+
+def test_move_uses_three_posts_and_publishes_to_another_worker(setup_move):
+    _, post, get = setup_move
+    result = operations.move_and_equip(_OPERATION, "100", "1", "2")
+    assert result["status"] == "accepted"
+    assert [call.args[0].split("/")[-2] for call in post.call_args_list] == [
+        "TransferItem", "TransferItem", "EquipItem"]
+    assert [call.kwargs["json"]["characterId"] for call in post.call_args_list] == ["1", "2", "2"]
+    assert [call.kwargs["json"].get("transferToVault") for call in post.call_args_list] == [True, False, None]
+    get.assert_not_called()
+    assert operations.move_and_equip(_OPERATION, "100", "1", "2") == result
+    assert post.call_count == 3
+
+    view = rahool.search(characterId="2")
+    assert view["pendingWriteCount"] == 1
+    assert view["nextCheckAt"]
+    assert view["snapshot"] != "before"
+    assert {row["instanceId"]: row["location"] for row in view["rows"]} == {
+        "100": "equipped", "200": "carried"}
+
+
+@pytest.mark.parametrize("failed_status, expected", [(400, "rejected"), (504, "unknown")])
+def test_second_leg_failure_preserves_confirmed_vault_location(setup_move, failed_status, expected):
+    _, post, get = setup_move
+    error = Mock(ok=False, status_code=failed_status, is_redirect=False)
+    error.json.return_value = {"ErrorCode": 99, "ErrorStatus": "Failure"}
+    post.side_effect = [post.return_value, error]
+    result = operations.move_and_equip(_OPERATION, "100", "1", "2")
+    assert result["status"] == expected
+    assert result["lastConfirmed"]["location"] == "vault"
+    assert rahool.search(instanceId="100")["rows"][0]["location"] == "vault"
+    assert post.call_count == 2
+    get.assert_not_called()
+
+
+def test_confirmed_effect_survives_lagging_bungie_reads(setup_move):
+    from datetime import datetime, timezone
+
+    operations.move_and_equip(_OPERATION, "100", "1", "2")
+    receipts = operations.receipts("99")
+    accepted_at = receipts[0]["acceptedAt"]
+    data = operations.polling.read_prepared("99", "profile")
+
+    def observed(at, rows):
+        return {**data, "sourceMintedAt": datetime.fromtimestamp(at, timezone.utc).isoformat(),
+                "rows": rows}
+
+    old_rows = data["rows"]
+    rows, pending = operations.apply_effects(observed(accepted_at + 60, old_rows), receipts)
+    assert pending == 1
+    assert rows[0]["location"] == "equipped"
+
+    _, pending = operations.apply_effects(observed(accepted_at + 61, rows), receipts)
+    assert pending == 0
+
+    rows, pending = operations.apply_effects(observed(accepted_at + 121, old_rows), receipts)
+    assert pending == 0
+    assert rows == old_rows
+
+
+@pytest.mark.parametrize("action,arguments,endpoint", [
+    ("transfer", {"instanceId": "100", "itemHash": 42, "toVault": True}, "TransferItem"),
+    ("equip", {"instanceId": "100"}, "EquipItem"),
+    ("lock", {"instanceId": "100", "locked": True}, "SetLockState"),
+    ("socket", {"instanceId": "100", "plugs": [{"socketIndex": 0, "plug": 12}]}, "InsertSocketPlugFree"),
+    ("equipLoadout", {"loadoutIndex": 0}, "EquipLoadout"),
+    ("snapshotLoadout", {"loadoutIndex": 0}, "SnapshotLoadout"),
+    ("renameLoadout", {"loadoutIndex": 0, "nameHash": 99}, "UpdateLoadoutIdentifiers"),
+    ("clearLoadout", {"loadoutIndex": 0}, "ClearLoadout"),
+])
+def test_each_standalone_write_publishes_without_a_get(setup_move, action, arguments, endpoint):
+    _, post, get = setup_move
+    result = operations.execute(action, _OPERATION, characterId="1", **arguments)
+    assert result["status"] == "accepted"
+    assert post.call_count == 1
+    assert post.call_args.args[0].endswith(f"/{endpoint}/")
+    assert result["confirmedEffects"]
+    assert rahool.search()["pendingWriteCount"] == 1
+    get.assert_not_called()
+
+
+def test_socket_and_lock_effects_compose_on_one_item(setup_move):
+    operations.execute("socket", _OPERATION, characterId="1", instanceId="100",
+                       plugs=[{"socketIndex": 0, "plug": 12}])
+    operations.execute("lock", _OPERATION.replace("abc", "abd"), characterId="1",
+                       instanceId="100", locked=True)
+    data = operations.polling.read_prepared("99", "profile")
+    rows, pending = operations.apply_effects(data, operations.receipts("99"))
+    assert pending == 2
+    assert rows[0]["state"] == 9
+    assert rows[0]["sockets"][0]["plugHash"] == 12
+
+
+def test_bulk_equip_only_projects_successful_items(setup_move):
+    _, post, get = setup_move
+    data = operations.polling.read_prepared("99", "profile")
+    data["rows"].append({**data["rows"][0], "instanceId": "101", "bucketHash": 9})
+    post.return_value.json.return_value = {"ErrorCode": 1, "Response": {
+        "equipResults": [{"itemInstanceId": "100", "equipStatus": 1}]}}
+    result = operations.execute("equipItems", _OPERATION, characterId="1", instanceIds=["100", "101"])
+    assert result["status"] == "partial"
+    assert result["steps"][0]["unconfirmedItemIds"] == ["101"]
+    assert {row["instanceId"]: row["location"] for row in rahool.search(characterId="1")["rows"]} == {
+        "100": "equipped", "101": "carried"}
+    get.assert_not_called()
+
+
+def test_rename_uses_prepared_identifiers_and_publishes_slot(setup_move):
+    _, post, _ = setup_move
+    operations.execute("renameLoadout", _OPERATION, characterId="1", loadoutIndex=0, nameHash=99)
+    assert post.call_args.kwargs["json"] == {
+        "membershipType": 3, "characterId": "1", "loadoutIndex": 0,
+        "nameHash": 99, "colorHash": 2, "iconHash": 3,
+    }
+    assert rahool.loadouts("1")["characters"]["1"]["loadouts"][0]["nameHash"] == 99
+
+
+def test_pull_and_subclass_use_same_receipt_path(setup_move, monkeypatch):
+    from VaultSentinelPlatform.vault import inventory_actions
+
+    _, post, get = setup_move
+    data = operations.polling.read_prepared("99", "profile")
+    data["rows"][0]["location"] = "postmaster"
+    manifest = Mock()
+    manifest.resolve_exact.return_value = {"inventory": {"bucketTypeHash": 8}}
+    manifest.resolve_many.return_value = {"42": {"itemType": 16, "displayProperties": {"name": "Gunslinger"}}}
+    monkeypatch.setattr(inventory_actions.ManifestCache, "instance", lambda: manifest)
+    operations.execute("pull", _OPERATION, characterId="1", instanceId="100", itemHash=42)
+    result = operations.execute("subclass", _OPERATION.replace("abc", "abd"),
+                                characterId="1", subclassName="Gunslinger")
+    assert result["status"] == "accepted"
+    assert [call.args[0].split("/")[-2] for call in post.call_args_list] == ["PullFromPostmaster", "EquipItem"]
+    assert rahool.search(instanceId="100")["rows"][0]["location"] == "equipped"
+    get.assert_not_called()

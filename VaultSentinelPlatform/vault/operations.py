@@ -1,0 +1,354 @@
+"""Execute Bungie actions and publish their confirmed effects for lazy reads."""
+import json
+import os
+import re
+import time
+from datetime import datetime
+from functools import lru_cache
+
+import requests
+from azure.core import MatchConditions
+from azure.core.exceptions import AzureError, HttpResponseError, ResourceExistsError, ResourceNotFoundError
+from azure.data.tables import TableServiceClient, UpdateMode
+
+from VaultSentinelPlatform.bungie.session_manager import BungieSessionManager
+from . import polling
+
+_SETTINGS = ("RAHOOL_WRITE_API_KEY", "RAHOOL_WRITE_CLIENT_ID", "RAHOOL_WRITE_CLIENT_SECRET",
+             "RAHOOL_WRITE_REDIRECT_URI", "RAHOOL_WRITE_STORAGE_CONNECTION_STRING")
+_VAULT_BUCKET = 138197802
+_ACTION_INTERVAL = 0.1
+_RECONCILIATION_WINDOW = 120
+
+
+class MoveUnavailable(ValueError):
+    """A validation or planning failure safe to show to the owner."""
+
+
+def enabled():
+    return (os.getenv("RAHOOL_WRITES_ENABLED") == "1"
+            and bool(os.getenv("AZURE_STORAGE_CONNECTION_STRING"))
+            and all(os.getenv(key) for key in _SETTINGS))
+
+
+def session_manager(member):
+    return BungieSessionManager(
+        api_key=os.environ["RAHOOL_WRITE_API_KEY"],
+        client_id=os.environ["RAHOOL_WRITE_CLIENT_ID"],
+        client_secret=os.environ["RAHOOL_WRITE_CLIENT_SECRET"],
+        redirect_uri=os.environ["RAHOOL_WRITE_REDIRECT_URI"],
+        storage_conn_str=os.environ["RAHOOL_WRITE_STORAGE_CONNECTION_STRING"],
+        table_name="RahoolWriteSessions", expected_membership=member, timeout=8,
+    )
+
+
+@lru_cache(maxsize=1)
+def table():
+    return TableServiceClient.from_connection_string(
+        os.environ["AZURE_STORAGE_CONNECTION_STRING"], retry_total=0,
+        connection_timeout=3, read_timeout=5,
+    ).create_table_if_not_exists("RahoolOperations")
+
+
+def partition(member):
+    return f"{os.environ['RAHOOL_OWNER_OID'].lower()}-{member}"
+
+
+def receipts(member):
+    return list(table().query_entities("PartitionKey eq @partition",
+                                       parameters={"partition": partition(member)}))
+
+
+def _lease(member):
+    blob = polling.container().get_blob_client(polling.prefix(member) + "writes")
+    try:
+        blob.upload_blob(b"", overwrite=False)
+    except ResourceExistsError:
+        pass
+    return blob.acquire_lease(lease_duration=60)
+
+
+def _post(manager, session, endpoint, body):
+    try:
+        response = requests.post(
+            f"{manager.api_base}/Destiny2/Actions/{endpoint}/",
+            json={**body, "membershipType": int(session["membership_type"])},
+            headers={"X-API-Key": manager.api_key, "Authorization": "Bearer " + session["access_token"]},
+            timeout=manager.timeout, allow_redirects=False,
+        )
+        envelope = response.json()
+        code = envelope["ErrorCode"]
+        if not isinstance(code, int) or isinstance(code, bool):
+            raise ValueError("Invalid Bungie response")
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        return {"status": "unknown"}
+    if code == 1 and response.ok:
+        result = {"status": "accepted"}
+        if endpoint == "Items/EquipItems":
+            payload = envelope.get("Response")
+            results = payload.get("equipResults") if isinstance(payload, dict) else None
+            result["equipResults"] = [
+                {"itemInstanceId": str(entry["itemInstanceId"]), "equipStatus": entry["equipStatus"]}
+                for entry in results or [] if isinstance(entry, dict)
+                and "itemInstanceId" in entry and "equipStatus" in entry
+            ] if isinstance(results, list) else []
+        return result
+    if response.status_code == 408 or response.status_code >= 500 or "timeout" in str(envelope.get("ErrorStatus", "")).lower():
+        return {"status": "unknown", "errorCode": code}
+    if code == 1 or response.is_redirect:
+        return {"status": "unknown"}
+    return {"status": "rejected", "errorCode": code, "errorStatus": envelope.get("ErrorStatus"),
+            "throttleSeconds": envelope.get("ThrottleSeconds")}
+
+
+def _result(record):
+    return {"operationId": record["RowKey"], "status": record["status"],
+            "steps": json.loads(record["steps"]),
+            "lastConfirmed": json.loads(record["effect"]) if record.get("effect") else None,
+            "confirmedEffects": _record_effects(record)}
+
+
+def move_and_equip(operationId, instanceId, sourceCharacterId, targetCharacterId):
+    return execute("move", operationId, instanceId=instanceId, characterId=sourceCharacterId,
+                   targetCharacterId=targetCharacterId)
+
+
+def execute(action, operationId, **arguments):
+    from . import inventory_actions
+
+    if not enabled():
+        raise MoveUnavailable("Rahool writes are disabled")
+    member = os.environ["RAHOOL_MEMBERSHIP_ID"]
+    if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", operationId):
+        raise MoveUnavailable("Supply an operation UUID")
+    signature = json.dumps([action, arguments], sort_keys=True, separators=(",", ":"))
+    try:
+        lease = _lease(member)
+    except HttpResponseError as exc:
+        if exc.status_code != 409:
+            raise
+        return {"operationId": operationId, "status": "busy"}
+
+    try:
+        store = table()
+        pk = partition(member)
+        try:
+            record = store.get_entity(pk, operationId)
+        except ResourceNotFoundError:
+            record = None
+        if record is not None:
+            previous = record.get("signature")
+            if previous is None:
+                previous = json.dumps(["move", {"instanceId": record["instanceId"],
+                                      "characterId": record["source"], "targetCharacterId": record["target"]}],
+                                      sort_keys=True, separators=(",", ":"))
+            if previous != signature:
+                raise MoveUnavailable("Operation ID is already bound to different arguments")
+            return _result(record)
+
+        history = receipts(member)
+        data = polling.read_prepared(member, "profile")
+        if not data:
+            raise MoveUnavailable("Load Rahool inventory before writing")
+        rows, loadouts, _ = project(data, history)
+        actions, resources = inventory_actions.plan(action, arguments, data, rows, loadouts)
+        for row in history:
+            if row["status"] not in {"inFlight", "unknown"}:
+                continue
+            blocked = json.loads(row["resources"]) if "resources" in row else [row["instanceId"]]
+            if set(blocked) & resources:
+                raise MoveUnavailable("A previous action on this item or character has an unresolved outcome")
+
+        if not actions:
+            record = {"PartitionKey": pk, "RowKey": operationId, "signature": signature,
+                      "status": "alreadySatisfied", "sequence": 0, "steps": "[]"}
+            store.create_entity(record)
+            return _result(record)
+        manager = session_manager(member)
+        session = manager.valid_session()
+        if str(session["membership_id"]) != member or not session["access_token"]:
+            raise MoveUnavailable("Linked Bungie membership unavailable")
+        steps, effects = [], []
+        record = {"PartitionKey": pk, "RowKey": operationId, "signature": signature,
+                  "resources": json.dumps(sorted(resources)), "status": "inFlight",
+                  "sequence": max((row["sequence"] for row in history), default=0) + 1,
+                  "steps": "[]"}
+        store.create_entity(record)
+        had_rejection = False
+        last_endpoints = {}
+        for previous in history:
+            for endpoint, timestamp in json.loads(previous.get("endpointTimes", "{}")).items():
+                last_endpoints[endpoint] = max(timestamp, last_endpoints.get(endpoint, 0))
+        endpoint_times = {}
+        for index, step in enumerate(actions):
+            lease.renew()
+            now = time.time()
+            wait = max(_ACTION_INTERVAL if index else 0,
+                       min(step.interval, last_endpoints.get(step.endpoint, 0) + step.interval - now))
+            if wait > 0:
+                time.sleep(wait)
+            result = _post(manager, session, step.endpoint, step.body)
+            last_endpoints[step.endpoint] = endpoint_times[step.endpoint] = time.time()
+            record["endpointTimes"] = json.dumps(endpoint_times)
+            if result["status"] == "accepted":
+                accepted_at = time.time()
+                confirmed = step.confirmed(result)
+                effects.extend({**effect, "acceptedAt": accepted_at} for effect in confirmed)
+                record["acceptedAt"] = accepted_at
+                record["effects"] = json.dumps(effects, separators=(",", ":"))
+                if action == "move" and confirmed:
+                    record["effect"] = json.dumps(confirmed[0]["value"])
+                if step.endpoint == "Items/EquipItems":
+                    statuses = {item["itemInstanceId"]: item["equipStatus"] for item in result["equipResults"]}
+                    requested = set(step.body["itemIds"])
+                    successful = {key for key in requested if statuses.get(key) == 1}
+                    omitted = requested - statuses.keys()
+                    failed = requested - successful - omitted
+                    if omitted:
+                        result["unconfirmedItemIds"] = sorted(omitted)
+                        effects.append({"kind": "refresh", "target": f"equipment:{step.body['characterId']}",
+                                        "acceptedAt": accepted_at, "value": None})
+                        record["effects"] = json.dumps(effects, separators=(",", ":"))
+                    if failed:
+                        result["failedItemIds"] = sorted(failed)
+                    if successful != requested:
+                        result["status"] = "partial" if successful else "unconfirmed" if omitted else "rejected"
+            steps.append({"action": step.name, **result})
+            record["steps"] = json.dumps(steps)
+            status = result["status"]
+            had_rejection |= status == "rejected"
+            keep_going = status == "accepted" or (step.continue_on_rejection and status == "rejected")
+            if keep_going and index < len(actions) - 1:
+                record["status"] = "inFlight"
+            elif had_rejection and keep_going:
+                record["status"] = "partial" if effects else "rejected"
+            else:
+                record["status"] = status
+            try:
+                store.update_entity(record, mode=UpdateMode.REPLACE)
+            except AzureError:
+                return {**_result(record), "published": False}
+            if not keep_going:
+                break
+        return _result(record)
+    finally:
+        try:
+            lease.release()
+        except HttpResponseError:
+            pass
+
+
+def _record_effects(record):
+    if "effects" in record:
+        return json.loads(record["effects"])
+    if record.get("effect"):
+        return [{"kind": "location", "target": record["instanceId"],
+                 "value": json.loads(record["effect"]), "acceptedAt": record["acceptedAt"]}]
+    return []
+
+
+def _matches(effect, items, loadouts):
+    value = effect["value"]
+    kind, target = effect["kind"], effect["target"]
+    if kind == "loadout":
+        slots = loadouts.get(target, {}).get("loadouts", [])
+        if effect["slot"] >= len(slots):
+            return False
+        return all(slots[effect["slot"]].get(key) == field for key, field in value.items())
+    row = items.get(target, {})
+    if kind == "location":
+        fields = ("location", "characterId")
+        if value.get("bucketHash") is not None:
+            fields += ("bucketHash",)
+        return all(row.get(key) == value[key] for key in fields)
+    if kind == "lock":
+        return "state" in row and bool(row["state"] & 1) == value
+    if kind == "socket":
+        sockets = row.get("sockets", [])
+        return effect["slot"] < len(sockets) and sockets[effect["slot"]].get("plugHash") == value
+    return False
+
+
+def _apply(effect, items, loadouts):
+    kind, target, value = effect["kind"], effect["target"], effect["value"]
+    if kind == "location":
+        fields = ("location", "characterId", "bucketHash")
+        items[target] = {"stats": {}, "sockets": [], "reusablePlugs": {}, **value, **items.get(target, {}), **{key: value[key] for key in fields}}
+        if value["location"] == "equipped" and value["bucketHash"] is not None:
+            for key, row in items.items():
+                if (key != target and row["location"] == "equipped"
+                        and row["characterId"] == value["characterId"]
+                        and row["bucketHash"] == value["bucketHash"]):
+                    items[key] = {**row, "location": "carried"}
+    elif kind == "lock" and target in items:
+        row = items[target]
+        items[target] = {**row, "state": (row.get("state", 0) & ~1) | int(value)}
+    elif kind == "socket" and target in items:
+        row = items[target]
+        sockets = list(row.get("sockets", []))
+        if effect["slot"] < len(sockets):
+            sockets[effect["slot"]] = {**sockets[effect["slot"]], "plugHash": value}
+            items[target] = {**row, "sockets": sockets, "stats": {}, "socketDetailsPending": True}
+    elif kind == "loadout":
+        character = loadouts.get(target, {})
+        slots = list(character.get("loadouts", []))
+        if effect["slot"] < len(slots):
+            slots[effect["slot"]] = {**slots[effect["slot"]], **value}
+            loadouts[target] = {**character, "loadouts": slots}
+
+
+def prepared_loadouts(data):
+    if "loadouts" in data:
+        return dict(data["loadouts"])
+    return {character: {"loadouts": slots}
+            for character, slots in (data.get("profile", {}).get("loadouts") or {}).items()}
+
+
+def project(data, history):
+    """Apply the latest confirmed effect per field to a prepared Bungie view."""
+    items = {row["instanceId"]: row for row in data["rows"] if row["instanceId"]}
+    loadouts = prepared_loadouts(data)
+    observed = dict(items)
+    observed_loadouts = dict(loadouts)
+    minted_at = data.get("sourceMintedAt")
+    try:
+        minted = datetime.fromisoformat(minted_at).timestamp() if minted_at else 0
+    except ValueError:
+        minted = 0
+    latest = {}
+    for record in sorted(history, key=lambda row: row["sequence"]):
+        for effect in _record_effects(record):
+            key = (effect["kind"], effect["target"], effect.get("slot"))
+            latest.pop(key, None)
+            latest[key] = (record, effect)
+    pending, caught_up = set(), {}
+    for record, effect in latest.values():
+        operation_id = record["RowKey"]
+        if record.get("reconciledAt", 0) and minted >= record["reconciledAt"]:
+            continue
+        accepted = effect["acceptedAt"]
+        wait = 60 if effect["kind"] == "refresh" else _RECONCILIATION_WINDOW
+        if minted >= accepted and (
+                minted >= accepted + wait or _matches(effect, observed, observed_loadouts)):
+            caught_up[operation_id] = record
+            continue
+        _apply(effect, items, loadouts)
+        pending.add(operation_id)
+    for operation_id, record in caught_up.items():
+        if operation_id not in pending and hasattr(record, "metadata"):
+            try:
+                table().update_entity({**record, "reconciledAt": minted}, mode=UpdateMode.REPLACE,
+                                      etag=record.metadata["etag"],
+                                      match_condition=MatchConditions.IfNotModified)
+            except AzureError:
+                pass
+    if not pending:
+        return data["rows"], loadouts, 0
+    rows = [items[row["instanceId"]] if row["instanceId"] else row for row in data["rows"]]
+    rows.extend(row for instance, row in items.items() if instance not in observed)
+    return rows, loadouts, len(pending)
+
+
+def apply_effects(data, operations):
+    rows, _, pending = project(data, operations)
+    return rows, pending

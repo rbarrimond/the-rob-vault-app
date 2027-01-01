@@ -78,3 +78,23 @@ def test_shared_snapshot_migrates_old_blobs_and_reuses_enrichment(monkeypatch, o
     fetch.assert_called_once_with(payload)
     blob.upload_blob.assert_called_once()
     blob.set_blob_metadata.assert_called_once()
+
+
+def test_forced_refresh_reuses_snapshot_updated_while_waiting(monkeypatch):
+    monkeypatch.setenv("RAHOOL_OWNER_OID", "test")
+    monkeypatch.setattr(polling.time, "time", lambda: 100)
+    client = Mock()
+    monkeypatch.setattr(polling, "container", lambda: client)
+    blob = client.get_blob_client.return_value
+    old_props = Mock(etag="old")
+    new_props = Mock(etag="new", size=42, metadata={"schema": polling._PROFILE_SNAPSHOT_SCHEMA, "checked": "99"})
+    blob.get_blob_properties.side_effect = [old_props, new_props]
+    stream = blob.download_blob.return_value
+    stream.properties = new_props
+    payload = {"snapshot": "new"}
+    stream.readall.return_value = gzip.compress(json.dumps(payload).encode())
+    fetch = Mock()
+
+    assert polling.shared("1", "profile", fetch, force=True) == (payload, 99)
+    fetch.assert_not_called()
+    blob.acquire_lease.return_value.release.assert_called_once()
