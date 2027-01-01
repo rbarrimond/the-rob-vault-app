@@ -4,7 +4,7 @@ Base each gear recommendation on available evidence. Identify the character or v
 
 ## Choose a Banshee query
 
-Default to the six dedicated (precompiled) tools at every reasoning level. Use Destiny2MCP for owned gear, socket state, account changes and verification. Never send account identifiers, credentials or player data in SQL.
+Default to the six dedicated (precompiled) tools at every reasoning level. Prefer Rahool for owned gear, socket state, currency balances, character summaries and saved loadouts. Use Destiny2MCP for unsupported reads, account changes and independent verification. Never send account identifiers, credentials or player data in SQL.
 
 - For a named item such as New Malpais, search first and use the matching hash for a focused socket call if needed. Skip search when the hash is known. Prefer this two-call path even when SQL could combine it. Use the dedicated tools for supported perk pairs, stat calculations and upgrade costs.
 - A warm SQL snapshot can still cost more server time than two dedicated calls. Saving one round trip or a modest number of bytes alone does not justify SQL. Use queryBanshee for an explicit SQL request, a question the dedicated tools cannot answer, or a custom join, aggregate or ranking that avoids many calls or large result sets. For example, count distinct weapons by damage type across a perk pool.
@@ -14,7 +14,7 @@ Default to the six dedicated (precompiled) tools at every reasoning level. Use D
 
 ## Choose the smallest Banshee response
 
-Use Destiny2MCP for ownership, current perks, mods, duplicates, stats and verification. Banshee is the read-only manifest catalog. Resolve definitions by item hash and keep possible rolls separate from owned choices.
+Use Rahool for ownership, current perks, mods, duplicates, stats, characters, saved loadouts and profile currencies. Use Destiny2MCP for unsupported reads, writes and exceptional verification. Banshee is the read-only manifest catalog. Resolve definitions by item hash and keep possible rolls separate from owned choices.
 
 - Use searchBansheeWeapons or searchBansheeArmor for catalog matches. A search can answer a theoretical perk-pair question by itself. Stop when the evidence answers the question.
 - For getBansheeSockets and getBansheeArmorSockets check the advertised schema. If detail is supported, explicitly choose summary for plug names, hashes, slots and sources. For activation, effects or synergy, request analysis directly with the relevant plug, slot, source or category. Read evidence by plug hash and distinguish descriptions from inferred mechanics. Leave unstated thresholds unknown.

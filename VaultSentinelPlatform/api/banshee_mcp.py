@@ -219,15 +219,17 @@ def _with_inventory(catalog_tools, dispatch):
     server = Server("VaultSentinelMCP", version=sql_worker.VERSION)
     name = "searchRahoolInventory"
     vendors = "searchRahoolVendors"
+    profile = "getRahoolProfile"
 
     @server.list_tools()
     async def tools():
         return [*await catalog_tools(), _tool(
             name, "Owned items by hash, instance or location. Details include stats and socket options "
-            "(5 rows max). Pass snapshot with nextOffset. Restart on restart=true. Refresh after writes.",
+            "(5 rows max). A currency hash or location=currency also searches cached profile currencies. "
+            "currencyCoverage=false means unknown. Pass snapshot with nextOffset. Restart on restart=true. Refresh after writes.",
             {"itemHash": {"type": "integer", "minimum": 1},
              "instanceId": _TEXT, "characterId": _TEXT, "snapshot": _TEXT,
-             "location": {"type": "string", "enum": ["vault", "profile", "carried", "equipped", "postmaster"]},
+             "location": {"type": "string", "enum": ["vault", "profile", "carried", "equipped", "postmaster", "currency"]},
              "refresh": {"type": "boolean"}, "details": {"type": "boolean"}, **_PAGE},
             [], paged=False), _tool(
             vendors, "Character vendor directory. Filter by vendorName or vendorHash for offers, "
@@ -235,14 +237,20 @@ def _with_inventory(catalog_tools, dispatch):
             {"characterId": {"type": "string", "pattern": "^[0-9]{1,20}$"},
              "vendorName": _TEXT, "vendorHash": {"type": "integer", "minimum": 1},
              "itemHash": {"type": "integer", "minimum": 1}, "snapshot": _TEXT,
-             "refresh": {"type": "boolean"}, **_PAGE}, ["characterId"], paged=False)]
+             "refresh": {"type": "boolean"}, **_PAGE}, ["characterId"], paged=False), _tool(
+            profile, "Cached character summaries, profile currencies, and optional saved loadouts. "
+            "Shares the inventory snapshot. Filter by characterId or currencyHash; null means unavailable. "
+            "Saved item plug lists are unmodified Bungie data, not live sockets. Restart on restart=true.",
+            {"characterId": {"type": "string", "pattern": "^[0-9]{1,20}$"},
+             "currencyHash": _HASH, "includeLoadouts": {"type": "boolean"},
+             "snapshot": _TEXT, "refresh": {"type": "boolean"}}, [], paged=False)]
 
     @server.call_tool()
     async def invoke(tool, arguments):
-        if tool not in (name, vendors):
+        if tool not in (name, vendors, profile):
             return await dispatch(tool, arguments)
         try:
-            reader = rahool.vendors if tool == vendors else rahool.search
+            reader = {name: rahool.search, vendors: rahool.vendors, profile: rahool.profile}[tool]
             return await asyncio.to_thread(reader, **{k: v for k, v in arguments.items() if k != "evaluation"})
         except Exception:
             _LOG.error("Rahool profile unavailable")

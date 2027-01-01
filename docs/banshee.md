@@ -32,9 +32,18 @@ SQL
 - `banshee_armor` contains itemType 2. `banshee_equipment` unifies the two catalogs. Use `item_hash` in the shared socket, category, source and option relations. Weapon searches and `banshee_roll` still use `weapon_hash`.
 - `banshee_membership` and `banshee_bonus` link equipment sets to their piece thresholds and sandbox effects. A missing perk description does not erase the threshold.
 
+## Rahool cached account reads (snapshot schema 2)
+
+Owner-authorized clients with `inventory.read` can use `searchRahoolInventory`, `searchRahoolVendors` and `getRahoolProfile`. Rahool is distinct from the static Banshee catalog and uses the existing linked Bungie session. Profile and inventory share one prepared snapshot and the same refresh cadence. Profile components include ProfileCurrencies (103), Characters (200) and CharacterLoadouts (206), alongside the existing inventory/item components. Schema 2 invalidates old prepared blobs rather than presenting unavailable components as empty.
+
+- `getRahoolProfile` accepts optional `characterId`, `currencyHash`, `includeLoadouts` (default false), `snapshot` and `refresh`. It returns the snapshot, ageSeconds, manifestVersion, character summaries, resolved profile currency rows and, on request, saved slots keyed by character ID. The original Bungie slot items and plug hash arrays are preserved; do not interpret saved plug arrays as indexed live sockets. Missing or disabled components return null, and an absent requested currency is not evidence of a zero balance. Explicit zero quantities are preserved.
+- `searchRahoolInventory` supports `location: "currency"` and an unscoped exact `itemHash` lookup includes profile currency rows. Unfiltered inventory totals and vault counts exclude profile currencies as before. `currencyCoverage` tells whether the component was returned.
+- Currency, character or loadout changes participate in the common snapshot hash. Pass the snapshot token to related reads and restart if requested. Profile currencies are not all possible vendor materials; inventory stacks may also need checking. Affordability is not purchase eligibility.
+- No additional Bungie request is required for profile reads within the inventory freshness window. Vendor snapshots retain their existing separate character scope and expiry.
+
 ## Connect to Banshee
 
-The Vault Function App hosts a native, stateless Streamable HTTP server at `https://<function-host>/api/banshee/mcp`. The official Python MCP SDK handles the protocol. The worker calls `CatalogQuery.parse` and the in-process manifest cache directly. There is no APIM hop or separate catalog API. The worker can contact Entra for signing keys, Azure Storage for throttling and Blob data, and Bungie for manifest refresh. Only queryBanshee accepts SQL. See [the hybrid interface and telemetry](banshee-sql.md). No tool requires a Bungie user session.
+The Vault Function App hosts a native, stateless Streamable HTTP server at `https://<function-host>/api/banshee/mcp`. The official Python MCP SDK handles the protocol. The worker calls `CatalogQuery.parse` and the in-process manifest cache directly. There is no APIM hop or separate catalog API. The worker can contact Entra for signing keys, Azure Storage for throttling and Blob data, and Bungie for manifest refresh. Only queryBanshee accepts SQL. See [the hybrid interface and telemetry](banshee-sql.md). Catalog tools do not require a Bungie user session; Rahool reads do.
 
 Use the [Terraform configuration](https://github.com/rbarrimond/azure-infra/blob/main/banshee.tf) and [Entra module](https://github.com/rbarrimond/azure-infra/blob/main/modules/banshee/main.tf). Set `banshee_access` to the approved user object IDs and OAuth client application IDs. A null value disables provisioning. Read `terraform output -json banshee` in the configured environment for `url`, `metadata`, `audience`, `authority` and `scope`.
 

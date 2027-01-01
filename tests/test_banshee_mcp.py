@@ -350,7 +350,7 @@ def rahool_catalog(monkeypatch):
 
     def resolve(hashes, table):
         names = {"10": "Master Rahool", "20": "Gear", "30": "Glimmer",
-                 "42": "Owned Gear", "50": "Plug", "60": "Range"}
+                 "42": "Owned Gear", "50": "Plug", "60": "Range", "70": "Strand"}
         return {key: {"displayProperties": {"name": names[key]}} for key in hashes if key in names}
 
     service = Mock()
@@ -444,3 +444,66 @@ def test_rahool_vendor_mirror(signed_in, monkeypatch, rahool_catalog):
     assert read("2", snapshot=page["snapshot"])["restart"]
     read(refresh=True)
     assert fetch.call_count == 3
+
+
+def test_rahool_profile_shared_snapshot(signed_in, monkeypatch, rahool_catalog):
+    from VaultSentinelPlatform.vault import rahool
+    monkeypatch.setenv("RAHOOL_MEMBERSHIP_ID", "123")
+    monkeypatch.setenv("RAHOOL_OWNER_OID", USER)
+    monkeypatch.setattr(rahool, "_snapshot", None)
+    profile = {
+        "profileInventory": {"data": {"items": [
+            {"itemHash": 42, "bucketHash": 138197802, "itemInstanceId": "1234"}]}},
+        "characterEquipment": {"data": {}}, "characterInventories": {"data": {}},
+        "itemComponents": {k: {"data": {}} for k in ("instances", "stats", "sockets", "reusablePlugs")},
+        "profileCurrencies": {"data": {"items": [{"itemHash": 30, "quantity": 159653}]}},
+        "characters": {"data": {"1": {"classType": 2, "light": 550}}},
+        "characterLoadouts": {"data": {"1": {"loadouts": [
+            {"nameHash": 70, "items": [{"itemInstanceId": "1234", "plugItemHashes": [50, 0, 42]}]},
+            {"nameHash": 0, "items": [{"itemInstanceId": "0"}]}]}}},
+    }
+    fetch = Mock(return_value=profile)
+    monkeypatch.setattr(rahool, "_request", fetch)
+    bearer = token(scp="manifest.read inventory.read")
+    assert call(signed_in, "getRahoolProfile")["isError"]
+    assert call(bearer, "getRahoolProfile", characterId="../")["isError"]
+    fetch.assert_not_called()
+    vault = call(bearer, "searchRahoolInventory", location="vault")["structuredContent"]
+    assert vault["total"] == 1
+    currency = call(bearer, "searchRahoolInventory", itemHash=30,
+                    snapshot=vault["snapshot"])["structuredContent"]
+    assert currency["currencyCoverage"] and currency["total"] == 1
+    assert currency["rows"][0]["quantity"] == 159653
+    assert currency["rows"][0]["itemName"] == "Glimmer"
+    assert currency["rows"][0]["location"] == "currency"
+    default = call(bearer, "searchRahoolInventory")["structuredContent"]
+    assert default["total"] == 1  # Existing unfiltered inventory count contract.
+    result = call(bearer, "getRahoolProfile", characterId="1", currencyHash=30,
+                  includeLoadouts=True, snapshot=vault["snapshot"])["structuredContent"]
+    assert result["snapshot"] == vault["snapshot"]
+    assert result["currencies"][0]["quantity"] == 159653
+    assert result["characters"][0]["className"] == "Warlock"
+    assert result["characters"][0]["light"] == 550
+    assert result["loadouts"]["1"][0]["name"] == "Strand"
+    assert result["loadouts"]["1"][0]["loadoutIndex"] == 0
+    assert result["loadouts"]["1"][0]["items"][0]["plugItemHashes"] == [50, 0, 42]
+    assert result["loadouts"]["1"][1]["empty"]
+    fetch.assert_called_once_with("123", "", rahool._COMPONENTS)
+    assert {"103", "200", "206"} <= set(rahool._COMPONENTS.split(","))
+
+    # A currency-only change invalidates the common snapshot.
+    profile["profileCurrencies"]["data"]["items"][0]["quantity"] = 0
+    changed = call(bearer, "getRahoolProfile", refresh=True,
+                   snapshot=vault["snapshot"])["structuredContent"]
+    assert changed["restart"]
+    zero = call(bearer, "getRahoolProfile", currencyHash=30)["structuredContent"]
+    assert zero["currencies"][0]["quantity"] == 0
+
+    # An unavailable component must not masquerade as a zero balance.
+    profile.pop("profileCurrencies")
+    profile.pop("characterLoadouts")
+    unknown = call(bearer, "getRahoolProfile", includeLoadouts=True,
+                   refresh=True)["structuredContent"]
+    assert unknown["currencies"] is None and unknown["loadouts"] is None
+    missing = call(bearer, "searchRahoolInventory", itemHash=30)["structuredContent"]
+    assert missing["total"] == 0 and not missing["currencyCoverage"]

@@ -1,10 +1,10 @@
 # The R.oB. Vault App
 
-Use Destiny2MCP for personal inventory and character reads. The Python Function App continues to host Banshee and the compatibility API. [Migration guide and comparison checks](docs/inventory-migration.md).
+Prefer the owner-scoped Rahool mirror for supported inventory, character, saved loadout and currency reads. Use Destiny2MCP for account changes, unsupported reads and exceptional verification. The Python Function App continues to host Banshee and the compatibility API. [Migration guide and comparison checks](docs/inventory-migration.md).
 
 | Question | Interface | Access |
 | --- | --- | --- |
-| Which items are in the vault or on a character? | Destiny2MCP `search_inventory`, `get_profile`, `get_character` and `get_item_details` | Destiny2MCP’s Bungie session |
+| Which items are in the vault or on a character? What is the balance or saved loadout? | Rahool `searchRahoolInventory` / `getRahoolProfile` | Linked Bungie session and owner-scoped Entra `inventory.read` |
 | Does an existing client require raw or decoded HTTP snapshots? | [Vault Sentinel HTTP API](static/openapi.yaml) under `/api` | A stored Bungie session for personal inventory and a Function key for protected routes |
 | Which weapons roll a perk pair, and which armor supports a mod or set bonus? | [Banshee](docs/banshee.md) at `/api/banshee/mcp` | Native Streamable HTTP MCP with delegated Microsoft Entra OAuth and `manifest.read` |
 
