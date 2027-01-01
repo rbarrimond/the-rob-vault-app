@@ -61,7 +61,7 @@ def request(method="tools/list", params=None, bearer=None, verb="POST", headers=
 
 def test_discovery_and_challenge():
     assert json.loads(function_app.banshee_resource_metadata(None).get_body()) == {
-        "resource": URL, "authorization_servers": [ISSUER], "scopes_supported": [SCOPE, SCOPE.replace("manifest.read", "weapons.read"), SCOPE.replace("manifest.read", "query.read")],
+        "resource": URL, "authorization_servers": [ISSUER], "scopes_supported": [SCOPE, SCOPE.replace("manifest.read", "weapons.read"), SCOPE.replace("manifest.read", "query.read"), SCOPE.replace("manifest.read", "inventory.read")],
         "bearer_methods_supported": ["header"],
     }
     res = request(headers={"x-functions-key": "unused", "x-banshee-gateway": "unused"})
@@ -119,7 +119,7 @@ def test_protocol(signed_in):
                                 "clientInfo": {"name": "offline", "version": "1"}}, signed_in)
     assert r.status_code == 200
     result = json.loads(r.get_body())["result"]
-    assert result["serverInfo"]["name"] == "banshee"
+    assert result["serverInfo"]["name"] == "VaultSentinelMCP"
     assert "tools" in result["capabilities"]
     assert request("notifications/initialized", bearer=signed_in).status_code == 202
     tools = json.loads(request(bearer=signed_in).get_body())["result"]["tools"]
@@ -341,3 +341,29 @@ def test_socket_detail_contract(monkeypatch, signed_in):
             assert not call(signed_in, tool, **{key: 1, "detail": mode})["isError"]
             assert read.call_args.args[0].detail == mode
         assert call(signed_in, tool, **{key: 1, "detail": "invalid"})["isError"]
+
+
+def test_rahool_owner_and_refresh(signed_in, monkeypatch):
+    from VaultSentinelPlatform.vault import rahool
+    monkeypatch.setenv("RAHOOL_MEMBERSHIP_ID", "123")
+    monkeypatch.setenv("RAHOOL_OWNER_OID", USER)
+    monkeypatch.setattr(rahool, "_snapshot", None)
+    name = "searchRahoolInventory"
+    profile = {"profileInventory": {"data": {"items": [
+        {"itemHash": 42, "bucketHash": 138197802, "itemInstanceId": "1234"},
+        {"itemHash": 42, "bucketHash": 138197802, "itemInstanceId": "5678"}]}},
+        "characterEquipment": {"data": {}}, "characterInventories": {"data": {}},
+        "itemComponents": {k: {"data": {}} for k in ("instances", "stats", "sockets", "reusablePlugs")}}
+    fetch = Mock(return_value=profile)
+    monkeypatch.setattr(rahool, "download", fetch)
+    assert call(signed_in, name)["isError"]
+    bearer = token(scp="manifest.read inventory.read")
+    first = call(bearer, name, limit=1)["structuredContent"]
+    assert first["total"] == 2 and first["nextOffset"] == 1
+    second = call(bearer, name, snapshot=first["snapshot"], offset=1)["structuredContent"]
+    assert second["rows"][0]["instanceId"] == "5678"
+    fetch.assert_called_once_with("123")
+    profile["profileInventory"]["data"]["items"].pop()
+    assert call(bearer, name, refresh=True, snapshot=first["snapshot"])["structuredContent"]["restart"]
+    monkeypatch.setenv("RAHOOL_OWNER_OID", CLIENT)
+    assert call(bearer, name)["isError"]

@@ -312,6 +312,12 @@ class BungieSessionManager:
         self._session_cache = token_entity
         return token_data
 
+    def valid_session(self) -> dict:
+        """Reload shared credentials before a mirror refresh."""
+        if not self._get_token_entity() or not self._ensure_token_valid():
+            raise ValueError("Bungie session unavailable")
+        return self.get_session()
+
     def get_session(self) -> dict:
         """
         Retrieve stored session info including access token, membershipId, and membershipType.

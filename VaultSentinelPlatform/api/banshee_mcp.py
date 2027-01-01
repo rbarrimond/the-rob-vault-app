@@ -10,6 +10,7 @@ from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
 
 from . import banshee_metrics
+from VaultSentinelPlatform.vault import rahool
 from VaultSentinelPlatform.manifest import analytics, sql_worker
 from VaultSentinelPlatform.exceptions import DependencyUnavailableError
 from VaultSentinelPlatform.manifest.upgrade_costs import UpgradeCostQuery
@@ -17,9 +18,9 @@ from VaultSentinelPlatform.manifest.banshee import CatalogQuery, InvalidRoll, We
 from VaultSentinelPlatform.manifest.cache import ManifestCache
 
 _LOG = logging.getLogger(__name__)
-_SERVER = Server("banshee", version=sql_worker.VERSION)
-_WEAPON_SERVER = Server("banshee", version=sql_worker.VERSION)
-_QUERY_SERVER = Server("banshee", version=sql_worker.VERSION)
+_SERVER = Server("VaultSentinelMCP", version=sql_worker.VERSION)
+_WEAPON_SERVER = Server("VaultSentinelMCP", version=sql_worker.VERSION)
+_QUERY_SERVER = Server("VaultSentinelMCP", version=sql_worker.VERSION)
 _SCHEMA = "getBansheeSchema"
 _QUERY = "queryBanshee"
 _COSTS = "getBansheeUpgradeCosts"
@@ -214,9 +215,44 @@ async def call_query_tool(name, arguments):
         return _error(analytics.ERRORS["unavailable"])
 
 
-async def handle(req: func.HttpRequest, host: str, *, allow_armor: bool, allow_query: bool = False) -> func.HttpResponse:
+def _with_inventory(catalog_tools, dispatch):
+    server = Server("VaultSentinelMCP", version=sql_worker.VERSION)
+    name = "searchRahoolInventory"
+
+    @server.list_tools()
+    async def tools():
+        return [*await catalog_tools(), _tool(
+            name, "Owned items by hash, instance or location. Details include stats and socket options "
+            "(5 rows max). Pass snapshot with nextOffset. Restart on restart=true. Refresh after writes.",
+            {"itemHash": {"type": "integer", "minimum": 1},
+             "instanceId": _TEXT, "characterId": _TEXT, "snapshot": _TEXT,
+             "location": {"type": "string", "enum": ["vault", "profile", "carried", "equipped", "postmaster"]},
+             "refresh": {"type": "boolean"}, "details": {"type": "boolean"}, **_PAGE},
+            [], paged=False)]
+
+    @server.call_tool()
+    async def invoke(tool, arguments):
+        if tool != name:
+            return await dispatch(tool, arguments)
+        try:
+            return await asyncio.to_thread(rahool.search, **{k: v for k, v in arguments.items() if k != "evaluation"})
+        except Exception:
+            _LOG.error("Rahool profile unavailable")
+            return _error("Inventory unavailable. Check the linked Bungie session.")
+
+    return server
+
+
+_INVENTORY = _with_inventory(list_tools, call_tool)
+_INVENTORY_SQL = _with_inventory(query_tools, call_query_tool)
+
+
+async def handle(req: func.HttpRequest, host: str, *, allow_armor: bool, allow_query: bool = False,
+                 allow_inventory: bool = False) -> func.HttpResponse:
     # Functions has no persistent ASGI lifespan. Each invocation owns its task group.
     server = _QUERY_SERVER if allow_query else _SERVER
+    if allow_inventory:
+        server = _INVENTORY_SQL if allow_query else _INVENTORY
     manager = StreamableHTTPSessionManager(
         app=server if allow_armor else _WEAPON_SERVER, stateless=True, json_response=True, max_request_body_size=65536,
         security_settings=TransportSecuritySettings(

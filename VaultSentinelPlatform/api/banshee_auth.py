@@ -66,7 +66,8 @@ def metadata():
         "resource": "https://" + access.host + _PATH,
         "authorization_servers": [access.issuer],
         "scopes_supported": [access.scope, access.scope.rsplit("/", 1)[0] + "/" + _WEAPONS,
-                             access.scope.rsplit("/", 1)[0] + "/" + _QUERY],
+                             access.scope.rsplit("/", 1)[0] + "/" + _QUERY,
+                             access.scope.rsplit("/", 1)[0] + "/inventory.read"],
         "bearer_methods_supported": ["header"],
     }), mimetype="application/json")
 
@@ -172,4 +173,7 @@ async def serve(req: func.HttpRequest) -> func.HttpResponse:
 
     from VaultSentinelPlatform.api.banshee_mcp import handle
     return await handle(req, access.host, allow_armor=_SCOPE in granted or _QUERY in granted,
-                        allow_query=_QUERY in granted)
+                        allow_query=_QUERY in granted,
+                        allow_inventory=("inventory.read" in granted and
+                                         user.lower() == os.getenv("RAHOOL_OWNER_OID", "").lower() and
+                                         os.getenv("RAHOOL_MEMBERSHIP_ID", "").isdigit()))
