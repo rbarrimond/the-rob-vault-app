@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import logging
 import threading
 import time
@@ -143,14 +144,19 @@ class ManifestCache:
             snapshot, built = self._get_query_service().analytics_snapshot()
             return self.version, snapshot, built
 
-    def query_catalog(self, query: CatalogQuery | WeaponStatQuery | UpgradeCostQuery | SchemaQuery) -> dict:
-        """Bind the response and its version under the same refresh lock."""
+    @contextmanager
+    def definition_snapshot(self):
+        """Keep batched lookups and their manifest version consistent during a refresh."""
         with self._lock:
             if self._query_service is None or time.monotonic() - self._checked_at >= 300:
                 if not self.ensure_manifest():
                     raise DependencyUnavailableError("Could not verify the current manifest.")
-            result = self._get_query_service().query_catalog(query)
-            return {"manifestVersion": self.version, **result}
+            yield self.version, self._get_query_service()
+
+    def query_catalog(self, query: CatalogQuery | WeaponStatQuery | UpgradeCostQuery | SchemaQuery) -> dict:
+        """Bind the response and its version under the same refresh lock."""
+        with self.definition_snapshot() as (version, service):
+            return {"manifestVersion": version, **service.query_catalog(query)}
 
     def _get_query_service(self) -> ManifestSQLiteQueryService:
         """Return the initialized query service, ensuring the manifest is ready first."""

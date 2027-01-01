@@ -10,6 +10,8 @@ from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError, Ht
 from azure.storage.blob import ContainerClient
 
 
+_SNAPSHOT_SCHEMA = "1"
+
 
 def interval(idle, playing):
     if idle >= 1800:
@@ -77,18 +79,24 @@ def shared(member, resource, fetch, *, force=False, period=30, background=False)
             pass
         props = blob.get_blob_properties()
 
+    def prepared(properties):
+        return properties.size > 0 and properties.metadata.get("schema") == _SNAPSHOT_SCHEMA
+
     def fresh(properties):
-        if force or not properties.size:
+        if force or not prepared(properties):
             return False
         if resource != "profile":
-            return time.time() < float(properties.metadata.get("expires", 0))
+            return time.time() < float(properties.metadata["expires"])
         return time.time() - float(properties.metadata["checked"]) < period
+
+    def read(lease=None):
+        stream = blob.download_blob(lease=lease)
+        return json.loads(gzip.decompress(stream.readall())), float(stream.properties.metadata["checked"])
 
     if fresh(props):
         if background:
             return props.metadata
-        stream = blob.download_blob()
-        return json.loads(gzip.decompress(stream.readall())), float(stream.properties.metadata["checked"])
+        return read()
     lease = _lease(blob, background)
     if lease is None:
         return {}
@@ -97,16 +105,19 @@ def shared(member, resource, fetch, *, force=False, period=30, background=False)
         if fresh(props):
             if background:
                 return props.metadata
-            return json.loads(gzip.decompress(blob.download_blob().readall())), float(props.metadata["checked"])
+            return read(lease)
+        previous = read(lease)[0] if prepared(props) else None
         checked = time.time()
-        result = fetch()
-        activities = result.get("characterActivities", {}).get("data", {})
-        playing = any(a.get("currentActivityHash") for a in activities.values())
-        metadata = {"checked": str(checked), "playing": "1" if playing else "0"}
+        result = fetch(previous)
+        metadata = {"schema": _SNAPSHOT_SCHEMA, "checked": str(checked),
+                    "playing": "1" if result.get("playing") else "0"}
         if resource != "profile":
-            metadata["expires"] = str(vendor_expiry(result, checked))
-        body = gzip.compress(json.dumps(result, separators=(",", ":")).encode(), compresslevel=1)
-        blob.upload_blob(body, metadata=metadata, overwrite=True, lease=lease)
+            metadata["expires"] = str(result["expires"])
+        if result == previous:
+            blob.set_blob_metadata(metadata, lease=lease)
+        else:
+            body = gzip.compress(json.dumps(result, separators=(",", ":")).encode(), compresslevel=1)
+            blob.upload_blob(body, metadata=metadata, overwrite=True, lease=lease)
         return metadata if background else (result, checked)
     finally:
         lease.release()
@@ -128,5 +139,5 @@ def tick(member, fetch):
     except ResourceNotFoundError:
         playing = False
     # Allow for timer jitter around each 30-second boundary.
-    shared(member, "profile", lambda: fetch(member, "profile"),
+    shared(member, "profile", lambda previous: fetch(member, "profile", previous),
            period=interval(idle, playing) - 2, background=True)

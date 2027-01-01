@@ -1,4 +1,4 @@
-"""Single-account, worker-local profile mirror. Shared adaptive polling with local indexes."""
+"""Search prepared inventory and vendor snapshots shared between workers."""
 import os
 import threading
 import time
@@ -7,13 +7,19 @@ import json
 
 import requests
 
-from . import polling
-
 from VaultSentinelPlatform.bungie.session_manager import BungieSessionManager
+from VaultSentinelPlatform.manifest.cache import ManifestCache
+
+from . import polling
 
 _lock = threading.Lock()
 _snapshot = None
 _COMPONENTS = "102,200,201,204,205,300,304,305,310"
+_DEFINITION_TABLES = {
+    "items": "DestinyInventoryItemDefinition",
+    "vendors": "DestinyVendorDefinition",
+    "stats": "DestinyStatDefinition",
+}
 
 
 def _request(member, path, components):
@@ -37,15 +43,54 @@ def download(member):
     return _request(member, "", _COMPONENTS)
 
 
-def _fetch(member, resource):
+def _fetch(member, resource, previous):
     if resource == "profile":
-        result = download(member)
-        index(result, {})  # Validate before publishing a shared snapshot.
+        profile = download(member)
+        rows = _inventory_rows(profile)
+        activities = profile.get("characterActivities", {}).get("data") or {}
+        metadata = {"playing": any(row.get("currentActivityHash") for row in activities.values())}
+        hashes = _inventory_hashes(rows)
     else:
+        checked = time.time()
         result = _request(member, f"Character/{resource}/Vendors/", "400,402")
-        if not all(isinstance(result[key]["data"], dict) for key in ("vendors", "sales")):
-            raise ValueError("Incomplete vendor data")
-    return result
+        rows = _vendor_rows(result)
+        metadata = {"expires": polling.vendor_expiry(result, checked)}
+        hashes = _vendor_hashes(rows)
+
+    with ManifestCache.instance().definition_snapshot() as (manifest_version, service):
+        saved = previous["definitions"] if previous and previous["manifestVersion"] == manifest_version else {}
+        definitions = {
+            kind: _resolve(service, kind, values, saved.get(kind, {}))
+            for kind, values in hashes.items()
+        }
+
+    data = {"manifestVersion": manifest_version, "rows": rows, "definitions": definitions}
+    if previous and all(previous.get(key) == value for key, value in data.items()):
+        version = previous["snapshot"]
+    else:
+        payload = json.dumps([member, resource, data], sort_keys=True, separators=(",", ":"))
+        version = hashlib.sha256(payload.encode()).hexdigest()
+    return {**data, **metadata, "snapshot": version}
+
+
+def _resolve(service, kind, hashes, saved):
+    missing = sorted(hashes.difference(saved), key=int)
+    found = service.resolve_many(missing, _DEFINITION_TABLES[kind]) if missing else {}
+    resolved = {key: saved[key] for key in hashes if key in saved}
+    for key in missing:
+        definition = found.get(key) or {}
+        display = definition.get("displayProperties") or {}
+        if kind == "items":
+            value = {k: v for k, v in {
+                "itemName": display.get("name"),
+                "itemType": definition.get("itemTypeDisplayName"),
+                "tier": (definition.get("inventory") or {}).get("tierTypeName"),
+            }.items() if v}
+        else:
+            value = display.get("name")
+        # Remember missing definitions until the manifest changes too.
+        resolved[key] = value
+    return resolved
 
 
 def _touch(member):
@@ -53,11 +98,12 @@ def _touch(member):
         polling.touch(member)
 
 
-def _read(member, resource, refresh):
+def _read(member, resource, refresh, previous=None):
     if os.getenv("AZURE_STORAGE_CONNECTION_STRING"):
-        result, checked = polling.shared(member, resource, lambda: _fetch(member, resource), force=refresh)
+        result, checked = polling.shared(
+            member, resource, lambda saved: _fetch(member, resource, saved), force=refresh)
         return result, time.monotonic() - max(0, time.time() - checked)
-    return _fetch(member, resource), time.monotonic()
+    return _fetch(member, resource, previous), time.monotonic()
 
 
 def poll():
@@ -65,21 +111,23 @@ def poll():
     polling.tick(member, _fetch)
 
 
-def index(profile, previous):
+def _inventory_rows(profile):
     parts = profile["itemComponents"]
     instances, stats, sockets, options = [
         parts[key]["data"] for key in ("instances", "stats", "sockets", "reusablePlugs")]
-    rows = {}
+    rows = []
+    seen = set()
     groups = [("profile", None, profile["profileInventory"]["data"])]
     for key, location in (("characterInventories", "carried"), ("characterEquipment", "equipped")):
         for character, inventory in profile[key]["data"].items():
             groups.append((location, character, inventory))
     for location, character, inventory in groups:
-        for position, item in enumerate(inventory["items"]):
+        for item in inventory["items"]:
             iid = item.get("itemInstanceId")
-            key = iid or (location, character, position)
-            if key in rows:
-                raise ValueError("Duplicate instance")
+            if iid:
+                if iid in seen:
+                    raise ValueError("Duplicate instance")
+                seen.add(iid)
             place = location
             if item["bucketHash"] == 215593132:
                 place = "postmaster"
@@ -92,8 +140,38 @@ def index(profile, previous):
                        stats=stats.get(iid, {}).get("stats", {}),
                        sockets=sockets.get(iid, {}).get("sockets", []),
                        reusablePlugs=options.get(iid, {}).get("plugs", {}))
-            rows[key] = previous[key] if previous.get(key) == row else row
+            rows.append(row)
     return rows
+
+
+def _inventory_hashes(rows):
+    items = {str(row["itemHash"]) for row in rows}
+    stats = set()
+    for row in rows:
+        stats.update(row["stats"])
+        items.update(str(socket["plugHash"]) for socket in row["sockets"] if socket.get("plugHash"))
+        for options in row["reusablePlugs"].values():
+            items.update(str(plug["plugItemHash"]) for plug in options if plug.get("plugItemHash"))
+    return {"items": items, "stats": stats}
+
+
+def _inventory_row(row, definitions, details):
+    result = {**row, **definitions["items"].get(str(row["itemHash"]), {})}
+    if not details:
+        return {k: v for k, v in result.items() if k not in ("stats", "sockets", "reusablePlugs")}
+
+    def plug_name(plug, key):
+        name = definitions["items"].get(str(plug.get(key)), {}).get("itemName")
+        return dict(plug, plugName=name) if name else plug
+
+    result["statNames"] = {key: definitions["stats"][key] for key in row["stats"]
+                           if definitions["stats"].get(key)}
+    result["sockets"] = [plug_name(socket, "plugHash") for socket in row["sockets"]]
+    result["reusablePlugs"] = {
+        key: [plug_name(plug, "plugItemHash") for plug in plugs]
+        for key, plugs in row["reusablePlugs"].items()
+    }
+    return result
 
 
 def search(itemHash=None, instanceId=None, location=None, characterId=None,
@@ -102,76 +180,74 @@ def search(itemHash=None, instanceId=None, location=None, characterId=None,
     member = os.environ["RAHOOL_MEMBERSHIP_ID"]
     _touch(member)
     with _lock:
-        current = _snapshot
-        if (refresh or not current or current[0] != member or time.monotonic() - current[1] >= 30):
-            old = current[3] if current and current[0] == member else {}
-            profile, checked = _read(member, "profile", refresh)
-            rows = index(profile, old)
-            if current and current[0] == member and rows == old and list(rows) == list(old):
-                version = current[2]
-            else:
-                payload = json.dumps(list(rows.values()), sort_keys=True, separators=(",", ":"))
-                version = hashlib.sha256(payload.encode()).hexdigest()
-            current = _snapshot = (member, checked, version, rows)
-    _, checked, version, rows = current
+        current = _snapshot if _snapshot and _snapshot[0] == member else None
+        if refresh or not current or time.monotonic() - current[1] >= 30:
+            data, checked = _read(member, "profile", refresh, current[2] if current else None)
+            current = _snapshot = (member, checked, data)
+    _, checked, data = current
+    version = data["snapshot"]
     if snapshot and version != snapshot:
         return {"restart": True, "snapshot": version}
     filters = dict(itemHash=itemHash, instanceId=instanceId, location=location, characterId=characterId)
-    hits = [row for row in rows.values()
+    hits = [row for row in data["rows"]
             if all(v is None or row[k] == v for k, v in filters.items())]
     end = offset + min(limit, 5 if details else 100)
-    page = hits[offset:end]
-    if not details:
-        page = [{k: v for k, v in row.items() if k not in ("stats", "sockets", "reusablePlugs")}
-                for row in page]
-    return dict(snapshot=version, ageSeconds=round(time.monotonic()-checked, 2),
+    page = [_inventory_row(row, data["definitions"], details) for row in hits[offset:end]]
+    return dict(snapshot=version, manifestVersion=data["manifestVersion"],
+                ageSeconds=round(time.monotonic()-checked, 2),
                 total=len(hits), rows=page, nextOffset=end if end < len(hits) else None)
 
 
 _vendor_cache = {}
 
 
-def _names(hashes, table):
-    from VaultSentinelPlatform.manifest.cache import ManifestCache
-    definitions = ManifestCache.instance().resolve_many(list(set(hashes)), table)
-    return {str(value["hash"]): value.get("displayProperties", {}).get("name", "")
-            for value in definitions.values()}
+def _vendor_rows(result):
+    directory = result["vendors"]["data"]
+    sales = result["sales"]["data"]
+    keys = sorted(directory.keys() | sales.keys(), key=int)
+    entries = []
+    for vendor in keys:
+        info = directory.get(vendor, {})
+        offers = sales.get(vendor, {}).get("saleItems", {})
+        summary = dict(vendorHash=int(vendor), enabled=info.get("enabled"),
+                       nextRefresh=info.get("nextRefreshDate"),
+                       offerCount=len(offers) if vendor in sales else None)
+        entries.append([summary, [offers[i] for i in sorted(offers, key=int)]])
+    return entries
+
+
+def _vendor_hashes(rows):
+    vendors = {str(info["vendorHash"]) for info, _ in rows}
+    items = set()
+    for _, offers in rows:
+        for offer in offers:
+            items.add(str(offer["itemHash"]))
+            items.update(str(cost["itemHash"]) for cost in offer.get("costs", []))
+    return {"vendors": vendors, "items": items}
 
 
 def _vendor_snapshot(member, character, refresh):
     key = (member, character)
     with _lock:
         cached = _vendor_cache.get(key)
-        if cached and not refresh and time.time() < cached[3]:
+        if cached and not refresh and time.time() < cached[1]["expires"]:
             return cached
-        result, checked = _read(member, character, refresh)
-        directory = result["vendors"]["data"]
-        sales = result["sales"]["data"]
-        keys = sorted(directory.keys() | sales.keys(), key=int)
-        names = _names(keys, "DestinyVendorDefinition")
-        entries = []
-        for vendor in keys:
-            info = directory.get(vendor, {})
-            offers = sales.get(vendor, {}).get("saleItems", {})
-            summary = dict(vendorHash=int(vendor), vendorName=names.get(vendor),
-                           enabled=info.get("enabled"), nextRefresh=info.get("nextRefreshDate"),
-                           offerCount=len(offers) if vendor in sales else None)
-            entries.append((summary, [offers[i] for i in sorted(offers, key=int)]))
-        version = hashlib.sha256(json.dumps([member, character, entries], sort_keys=True).encode()).hexdigest()
+        data, checked = _read(member, character, refresh, cached[1] if cached else None)
         if len(_vendor_cache) >= 3 and key not in _vendor_cache:
             del _vendor_cache[min(_vendor_cache, key=lambda k: _vendor_cache[k][0])]
-        fetched = time.time() - (time.monotonic() - checked)
-        cached = _vendor_cache[key] = (checked, version, entries, polling.vendor_expiry(result, fetched))
+        cached = _vendor_cache[key] = (checked, data)
         return cached
 
 
 def vendors(characterId, vendorName=None, vendorHash=None, itemHash=None,
             offset=0, limit=50, refresh=False, snapshot=None):
-    checked, version, entries, _ = _vendor_snapshot(os.environ["RAHOOL_MEMBERSHIP_ID"], characterId, refresh)
+    checked, data = _vendor_snapshot(os.environ["RAHOOL_MEMBERSHIP_ID"], characterId, refresh)
+    version = data["snapshot"]
     if snapshot and snapshot != version:
         return {"restart": True, "snapshot": version}
     hits = []
-    for info, offers in entries:
+    for info, offers in data["rows"]:
+        info = dict(info, vendorName=data["definitions"]["vendors"].get(str(info["vendorHash"])))
         if vendorHash and vendorHash != info["vendorHash"]:
             continue
         if vendorName and vendorName.casefold() not in (info["vendorName"] or "").casefold():
@@ -183,13 +259,13 @@ def vendors(characterId, vendorName=None, vendorHash=None, itemHash=None,
             if itemHash is None or itemHash == offer["itemHash"]:
                 hits.append({**info, **offer})
     page = hits[offset:offset + limit]
-    items = [entry for row in page if "itemHash" in row for entry in [row, *row.get("costs", [])]]
-    if items:
-        names = _names([item["itemHash"] for item in items], "DestinyInventoryItemDefinition")
-        for row in page:
-            row["itemName"] = names.get(str(row["itemHash"]))
-            row["costs"] = [dict(cost, itemName=names.get(str(cost["itemHash"])))
+    names = data["definitions"]["items"]
+    for row in page:
+        if "itemHash" in row:
+            row["itemName"] = names.get(str(row["itemHash"]), {}).get("itemName")
+            row["costs"] = [dict(cost, itemName=names.get(str(cost["itemHash"]), {}).get("itemName"))
                             for cost in row.get("costs", [])]
     end = offset + len(page)
-    return dict(characterId=characterId, snapshot=version, ageSeconds=round(time.monotonic()-checked, 2),
+    return dict(characterId=characterId, snapshot=version, manifestVersion=data["manifestVersion"],
+                ageSeconds=round(time.monotonic()-checked, 2),
                 total=len(hits), rows=page, nextOffset=end if end < len(hits) else None)

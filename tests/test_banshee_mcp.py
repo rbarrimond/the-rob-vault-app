@@ -1,5 +1,6 @@
 """Exercise the Function, real token validation and SDK transport with offline keys."""
 import asyncio
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import time
@@ -343,7 +344,31 @@ def test_socket_detail_contract(monkeypatch, signed_in):
         assert call(signed_in, tool, **{key: 1, "detail": "invalid"})["isError"]
 
 
-def test_rahool_owner_and_refresh(signed_in, monkeypatch):
+@pytest.fixture
+def rahool_catalog(monkeypatch):
+    from VaultSentinelPlatform.vault import rahool
+
+    def resolve(hashes, table):
+        names = {"10": "Master Rahool", "20": "Gear", "30": "Glimmer",
+                 "42": "Owned Gear", "50": "Plug", "60": "Range"}
+        return {key: {"displayProperties": {"name": names[key]}} for key in hashes if key in names}
+
+    service = Mock()
+    service.resolve_many.side_effect = resolve
+    catalog = Mock()
+
+    @contextmanager
+    def definitions():
+        yield catalog.version, service
+
+    catalog.version = "test-manifest"
+    catalog.definition_snapshot = definitions
+    monkeypatch.setattr(rahool.ManifestCache, "instance", lambda: catalog)
+    monkeypatch.delenv("AZURE_STORAGE_CONNECTION_STRING", raising=False)
+    return catalog, service
+
+
+def test_rahool_owner_and_refresh(signed_in, monkeypatch, rahool_catalog):
     from VaultSentinelPlatform.vault import rahool
     monkeypatch.setenv("RAHOOL_MEMBERSHIP_ID", "123")
     monkeypatch.setenv("RAHOOL_OWNER_OID", USER)
@@ -354,28 +379,46 @@ def test_rahool_owner_and_refresh(signed_in, monkeypatch):
         {"itemHash": 42, "bucketHash": 138197802, "itemInstanceId": "5678"}]}},
         "characterEquipment": {"data": {}}, "characterInventories": {"data": {}},
         "itemComponents": {k: {"data": {}} for k in ("instances", "stats", "sockets", "reusablePlugs")}}
+    profile["itemComponents"]["stats"]["data"]["1234"] = {"stats": {"60": {"value": 42}}}
+    profile["itemComponents"]["sockets"]["data"]["1234"] = {"sockets": [{"plugHash": 50}]}
+    profile["itemComponents"]["reusablePlugs"]["data"]["1234"] = {
+        "plugs": {"0": [{"plugItemHash": 50, "canInsert": True}]}}
     fetch = Mock(return_value=profile)
     monkeypatch.setattr(rahool, "download", fetch)
     assert call(signed_in, name)["isError"]
     bearer = token(scp="manifest.read inventory.read")
     first = call(bearer, name, limit=1)["structuredContent"]
     assert first["total"] == 2 and first["nextOffset"] == 1
+    assert first["manifestVersion"] == "test-manifest"
+    assert first["rows"][0]["itemName"] == "Owned Gear"
+    detail = call(bearer, name, instanceId="1234", details=True)["structuredContent"]["rows"][0]
+    assert detail["stats"]["60"]["value"] == 42 and detail["statNames"]["60"] == "Range"
+    assert detail["sockets"][0]["plugName"] == "Plug"
+    assert detail["reusablePlugs"]["0"][0]["plugName"] == "Plug"
     second = call(bearer, name, snapshot=first["snapshot"], offset=1)["structuredContent"]
     assert second["rows"][0]["instanceId"] == "5678"
     fetch.assert_called_once_with("123")
+    catalog, service = rahool_catalog
+    service.resolve_many.reset_mock()
+    unchanged = call(bearer, name, refresh=True)["structuredContent"]
+    assert unchanged["snapshot"] == first["snapshot"]
+    service.resolve_many.assert_not_called()
+    catalog.version = "new-manifest"
+    changed = call(bearer, name, refresh=True)["structuredContent"]
+    assert changed["snapshot"] != first["snapshot"]
+    assert changed["manifestVersion"] == "new-manifest"
+    assert service.resolve_many.call_count == 2
     profile["profileInventory"]["data"]["items"].pop()
     assert call(bearer, name, refresh=True, snapshot=first["snapshot"])["structuredContent"]["restart"]
     monkeypatch.setenv("RAHOOL_OWNER_OID", CLIENT)
     assert call(bearer, name)["isError"]
 
 
-def test_rahool_vendor_mirror(signed_in, monkeypatch):
+def test_rahool_vendor_mirror(signed_in, monkeypatch, rahool_catalog):
     from VaultSentinelPlatform.vault import rahool
     monkeypatch.setenv("RAHOOL_MEMBERSHIP_ID", "123")
     monkeypatch.setenv("RAHOOL_OWNER_OID", USER)
     monkeypatch.setattr(rahool, "_vendor_cache", {})
-    monkeypatch.setattr(rahool, "_names", lambda hashes, table: {
-        "10": "Master Rahool", "20": "Gear", "30": "Glimmer"})
     sale = {"itemHash": 20, "saleStatus": 1, "costs": [{"itemHash": 30, "quantity": 50}]}
     fetch = Mock(return_value={"vendors": {"data": {"10": {"enabled": True}}},
                                "sales": {"data": {"10": {"saleItems": {"1": sale}},
@@ -389,7 +432,11 @@ def test_rahool_vendor_mirror(signed_in, monkeypatch):
     def read(character="1", **args):
         return call(bearer, tool, characterId=character, **args)["structuredContent"]
     assert read()["total"] == 2
+    _, service = rahool_catalog
+    service.resolve_many.reset_mock()
     row = read(vendorName="rahool")["rows"][0]
+    assert row["itemName"] == "Gear"
+    service.resolve_many.assert_not_called()
     assert row["costs"][0]["itemName"] == "Glimmer" and row["saleStatus"] == 1
     page = read(itemHash=20, limit=1)
     assert page["total"] == 2 and page["nextOffset"] == 1

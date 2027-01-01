@@ -1,3 +1,5 @@
+import gzip
+import json
 from datetime import datetime, timezone
 from unittest.mock import Mock
 
@@ -37,3 +39,38 @@ def test_timer_only_reads_profile(monkeypatch):
     assert shared.call_args.args[:2] == ("1", "profile")
     assert shared.call_args.kwargs == {"period": 58, "background": True}
     client.upload_blob.assert_not_called()
+
+
+
+def test_shared_snapshot_migrates_raw_blobs_and_reuses_enrichment(monkeypatch):
+    monkeypatch.setenv("RAHOOL_OWNER_OID", "test")
+    monkeypatch.setattr(polling.time, "time", lambda: 100)
+    client = Mock()
+    monkeypatch.setattr(polling, "container", lambda: client)
+    blob = client.get_blob_client.return_value
+    props = blob.get_blob_properties.return_value
+    props.size = 42
+    props.metadata = {"checked": "99"}
+    payload = {"manifestVersion": "catalog", "snapshot": "version", "rows": [],
+               "definitions": {"items": {"1": {"itemName": "Gear"}}}, "playing": False}
+    fetch = Mock(return_value=payload)
+
+    # A fresh raw snapshot from the old implementation must still be replaced.
+    assert polling.shared("1", "profile", fetch) == (payload, 100)
+    fetch.assert_called_once_with(None)
+    data = blob.upload_blob.call_args.args[0]
+    assert json.loads(gzip.decompress(data)) == payload
+    props.metadata = blob.upload_blob.call_args.kwargs["metadata"]
+    stream = blob.download_blob.return_value
+    stream.readall.return_value = data
+    stream.properties = props
+
+    fetch.reset_mock()
+    assert polling.shared("1", "profile", fetch) == (payload, 100)
+    fetch.assert_not_called()
+
+    # An unchanged forced refresh can keep the same compressed body.
+    assert polling.shared("1", "profile", fetch, force=True) == (payload, 100)
+    fetch.assert_called_once_with(payload)
+    blob.upload_blob.assert_called_once()
+    blob.set_blob_metadata.assert_called_once()
