@@ -10,8 +10,9 @@ from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError, Ht
 from azure.storage.blob import ContainerClient
 
 
-# Profile snapshots from schema 2 may have cached null loadout names.
-_PROFILE_SNAPSHOT_SCHEMA = "3"
+# Schema 4 stores gear tier and raw per-item data for visibility levels.
+_PROFILE_SNAPSHOT_SCHEMA = "4"
+_ITEM_SNAPSHOT_SCHEMA = "1"
 _VENDOR_SNAPSHOT_SCHEMA = "2"
 
 
@@ -70,9 +71,12 @@ def _lease(blob, background):
             time.sleep(0.25)
 
 
-def shared(member, resource, fetch, *, force=False, period=30, background=False):
+def shared(member, resource, fetch, *, force=False, period=30, background=False, minimum_checked=0):
     is_profile = resource == "profile"
-    schema = _PROFILE_SNAPSHOT_SCHEMA if is_profile else _VENDOR_SNAPSHOT_SCHEMA
+    is_item = resource.startswith("item-details/")
+    is_vendor = not (is_profile or is_item)
+    schema = (_PROFILE_SNAPSHOT_SCHEMA if is_profile else
+              _ITEM_SNAPSHOT_SCHEMA if is_item else _VENDOR_SNAPSHOT_SCHEMA)
     blob = container().get_blob_client(prefix(member) + "data/" + resource)
     try:
         props = blob.get_blob_properties()
@@ -91,9 +95,10 @@ def shared(member, resource, fetch, *, force=False, period=30, background=False)
     def fresh(properties):
         if (force and properties.etag == initial_etag) or not prepared(properties):
             return False
-        if not is_profile:
+        if is_vendor:
             return time.time() < float(properties.metadata["expires"])
-        return time.time() - float(properties.metadata["checked"]) < period
+        checked = float(properties.metadata["checked"])
+        return checked >= minimum_checked and time.time() - checked < period
 
     def read(lease=None):
         stream = blob.download_blob(lease=lease)
@@ -117,7 +122,7 @@ def shared(member, resource, fetch, *, force=False, period=30, background=False)
         result = fetch(previous)
         metadata = {"schema": schema, "checked": str(checked),
                     "playing": "1" if result.get("playing") else "0"}
-        if not is_profile:
+        if is_vendor:
             metadata["expires"] = str(result["expires"])
         if result == previous:
             blob.set_blob_metadata(metadata, lease=lease)

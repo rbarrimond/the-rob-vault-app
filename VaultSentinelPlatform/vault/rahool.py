@@ -4,11 +4,14 @@ import threading
 import time
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 
 import requests
+from azure.core.exceptions import AzureError
 
 from VaultSentinelPlatform.bungie.session_manager import BungieSessionManager
+from VaultSentinelPlatform.exceptions import DependencyUnavailableError
 from VaultSentinelPlatform.manifest.cache import ManifestCache
 
 from . import operations, polling
@@ -16,6 +19,10 @@ from . import operations, polling
 _lock = threading.Lock()
 _snapshot = None
 _COMPONENTS = "102,103,200,201,204,205,206,300,304,305,310"
+_ITEM_COMPONENTS = "301,302,308,309"
+_PLUG_CATEGORIES = {"armorArchetype": "armor_archetypes",
+                    "tuning": "core.gear_systems.armor_tiering.plugs.tuning.mods"}
+_INTERNAL_ITEM_FIELDS = {"commonData", "instanceData"}
 _DEFINITION_TABLES = {
     "items": "DestinyInventoryItemDefinition",
     "vendors": "DestinyVendorDefinition",
@@ -96,6 +103,7 @@ def _resolve(service, kind, hashes, saved):
                 "itemName": display.get("name"),
                 "itemType": definition.get("itemTypeDisplayName"),
                 "tier": (definition.get("inventory") or {}).get("tierTypeName"),
+                "plugCategory": (definition.get("plug") or {}).get("plugCategoryIdentifier"),
             }.items() if v}
         elif kind == "loadoutNames":
             value = definition.get("name")
@@ -161,7 +169,7 @@ def _profile_data(profile):
 def profile(characterId=None, currencyHash=None, includeLoadouts=False,
             refresh=False, snapshot=None):
     """Read profile components from the exact inventory snapshot; never re-fetch per component."""
-    data, _, saved, version, freshness = _inventory_view(refresh)
+    data, _, saved, version, freshness, _ = _inventory_view(refresh)
     if snapshot and version != snapshot:
         return {"restart": True, "snapshot": version}
     cached = data["profile"]
@@ -223,10 +231,13 @@ def _inventory_rows(profile):
                 place = "postmaster"
             elif location == "profile" and item["bucketHash"] == 138197802:
                 place = "vault"
+            instance = instances.get(iid) or {}
             row = dict(itemHash=item["itemHash"], instanceId=iid, location=place,
                        characterId=character, bucketHash=item["bucketHash"],
                        quantity=item.get("quantity", 1), state=item.get("state", 0),
-                       power=instances.get(iid, {}).get("primaryStat", {}).get("value"),
+                       power=(instance.get("primaryStat") or {}).get("value"),
+                       gearTier=instance.get("gearTier"),
+                       commonData=item, instanceData=instance or None,
                        stats=stats.get(iid, {}).get("stats", {}),
                        sockets=sockets.get(iid, {}).get("sockets", []),
                        reusablePlugs=options.get(iid, {}).get("plugs", {}))
@@ -246,7 +257,9 @@ def _inventory_hashes(rows):
 
 
 def _inventory_row(row, definitions, details):
-    result = {**row, **definitions["items"].get(str(row["itemHash"]), {})}
+    definition = definitions["items"].get(str(row["itemHash"]), {})
+    result = {"gearTier": None, **{k: v for k, v in row.items() if k not in _INTERNAL_ITEM_FIELDS},
+              **{k: v for k, v in definition.items() if k != "plugCategory"}}
     if not details:
         return {k: v for k, v in result.items() if k not in ("stats", "sockets", "reusablePlugs")}
 
@@ -261,6 +274,79 @@ def _inventory_row(row, definitions, details):
         key: [plug_name(plug, "plugItemHash") for plug in plugs]
         for key, plugs in row["reusablePlugs"].items()
     }
+    return result
+
+
+def _supplemental_item(instance_id, minimum_checked, refresh):
+    if not instance_id or not re.fullmatch(r"[0-9]{1,20}", instance_id):
+        return None, None
+    member = os.environ["RAHOOL_MEMBERSHIP_ID"]
+
+    def fetch(_):
+        return _request(member, f"Item/{instance_id}/", _ITEM_COMPONENTS)
+
+    if os.getenv("AZURE_STORAGE_CONNECTION_STRING"):
+        return polling.shared(member, f"item-details/{instance_id}", fetch,
+                              force=refresh, minimum_checked=minimum_checked)
+    return fetch(None), time.time()
+
+
+def _visible_inventory_row(row, observed, definitions, detail, legacy, refresh, detail_since):
+    result = _inventory_row(row, definitions, legacy or detail in ("analysis", "full"))
+    common = (observed or {}).get("commonData") or {}
+    instance = (observed or {}).get("instanceData") or {}
+    energy = instance.get("energy")
+    result.update(
+        equipped=row["location"] == "equipped",
+        locked=bool(row["state"] & 1) if row.get("state") is not None else None,
+        damageType=instance.get("damageType"),
+        damageTypeHash=instance.get("damageTypeHash"),
+        energy=None if energy is None else {
+            key: energy.get(key) for key in ("energyUsed", "energyCapacity")
+        },
+    )
+    if detail not in ("analysis", "full"):
+        return result
+
+    result.update(
+        energy=energy, canEquip=instance.get("canEquip"), cannotEquipReason=instance.get("cannotEquipReason"),
+        transferStatus=common.get("transferStatus"), lockable=common.get("lockable"),
+        dismantlePermission=common.get("dismantlePermission"),
+        overrideStyleItemHash=common.get("overrideStyleItemHash"),
+    )
+    categories = {}
+    for socket in result["sockets"]:
+        plug = definitions["items"].get(str(socket.get("plugHash")), {})
+        if plug.get("plugCategory"):
+            categories[plug["plugCategory"]] = socket
+    result.update({name: categories.get(category) for name, category in _PLUG_CATEGORIES.items()})
+    supplemental = None
+    checked_at = None
+    status = "notApplicable"
+    if row.get("instanceId"):
+        status = "deferred"
+        if refresh or not detail_since or time.time() >= detail_since + 30:
+            try:
+                supplemental, checked_at = _supplemental_item(row["instanceId"], detail_since, refresh)
+                status = "checked" if supplemental is not None else "unavailable"
+            except (AzureError, requests.RequestException, DependencyUnavailableError, ValueError, KeyError):
+                status = "unavailable"
+    result.update(
+        activePerks=(_component(supplemental or {}, "perks") or {}).get("perks"),
+        objectives=(_component(supplemental or {}, "objectives") or {}).get("objectives"),
+        plugObjectives=(_component(supplemental or {}, "plugObjectives") or {}).get("objectivesPerPlug"),
+        itemDetailsStatus=status,
+        itemDetailsCheckedAt=datetime.fromtimestamp(checked_at, timezone.utc).isoformat() if checked_at else None,
+    )
+    if detail == "full":
+        result["raw"] = {
+            "item": (observed or {}).get("commonData"),
+            "instance": (observed or {}).get("instanceData"),
+            "stats": (observed or {}).get("stats"),
+            "sockets": (observed or {}).get("sockets"),
+            "reusablePlugs": (observed or {}).get("reusablePlugs"),
+            "supplemental": supplemental,
+        }
     return result
 
 
@@ -301,12 +387,13 @@ def _inventory_view(refresh):
     next_check = datetime.fromtimestamp(suggested_check, timezone.utc)
     freshness = dict(ageSeconds=round(age, 2), sourceMintedAt=data.get("sourceMintedAt"),
                      pendingWriteCount=pending, nextCheckAt=next_check.isoformat())
-    return data, rows, loadouts, version, freshness
+    detail_since = max((row.get("acceptedAt", 0) for row in receipts), default=0)
+    return data, rows, loadouts, version, freshness, detail_since
 
 
 def search(itemHash=None, instanceId=None, location=None, characterId=None,
-           offset=0, limit=50, refresh=False, snapshot=None, details=False):
-    data, rows, _, version, freshness = _inventory_view(refresh)
+           offset=0, limit=50, refresh=False, snapshot=None, details=False, detail=None):
+    data, rows, _, version, freshness, detail_since = _inventory_view(refresh)
     if snapshot and version != snapshot:
         return {"restart": True, "snapshot": version}
     filters = dict(itemHash=itemHash, instanceId=instanceId, location=location, characterId=characterId)
@@ -317,15 +404,22 @@ def search(itemHash=None, instanceId=None, location=None, characterId=None,
         rows = [*rows, *(currencies or [])]
     hits = [row for row in rows
             if all(v is None or row[k] == v for k, v in filters.items())]
-    end = offset + min(limit, 5 if details else 100)
-    page = [_inventory_row(row, data["definitions"], details) for row in hits[offset:end]]
+    legacy = detail is None and details
+    selected = detail or "summary"
+    end = offset + min(limit, 5 if legacy or selected != "summary" else 100)
+    observed = {row["instanceId"]: row for row in data["rows"] if row["instanceId"]}
+    page = [
+        _visible_inventory_row(row, observed.get(row["instanceId"], row), data["definitions"],
+                               selected, legacy, refresh, detail_since)
+        for row in hits[offset:end]
+    ]
     return dict(snapshot=version, manifestVersion=data["manifestVersion"], **freshness,
                 total=len(hits), rows=page, nextOffset=end if end < len(hits) else None,
                 currencyCoverage=currencies is not None)
 
 
 def loadouts(characterId=None, refresh=False):
-    _, _, saved, version, freshness = _inventory_view(refresh)
+    _, _, saved, version, freshness, _ = _inventory_view(refresh)
     if characterId is not None:
         saved = {key: value for key, value in saved.items() if key == characterId}
     return dict(snapshot=version, characters=saved, **freshness)

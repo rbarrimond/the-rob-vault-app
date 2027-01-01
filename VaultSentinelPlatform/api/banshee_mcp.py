@@ -217,7 +217,7 @@ async def call_query_tool(name, arguments):
 
 
 def _with_inventory(catalog_tools, dispatch, *, allow_write=False):
-    server = Server("VaultSentinelMCP", version="1.2.0")
+    server = Server("VaultSentinelMCP", version="1.3.0")
     name = "searchRahoolInventory"
     vendors = "searchRahoolVendors"
     profile = "getRahoolProfile"
@@ -226,13 +226,16 @@ def _with_inventory(catalog_tools, dispatch, *, allow_write=False):
     @server.list_tools()
     async def tools():
         items = [*await catalog_tools(), _tool(
-            name, "Owned items by hash, instance or location. Details include stats and socket options "
-            "(5 rows max). A currency hash or location=currency also searches cached profile currencies. "
+            name, "Owned items by hash, instance or location. Rows include Bungie gearTier when applicable. "
+            "Use detail=summary for browsing, analysis for equipped stats, plugs and live flags, or full for raw item data. "
+            "Analysis and full have a 5-row cap and may fetch missing item components on demand. "
+            "Legacy details=true keeps its cached stats and sockets. A currency hash or location=currency also searches cached profile currencies. "
             "currencyCoverage=false means unknown. Pass snapshot with nextOffset. Restart on restart=true. Confirmed Rahool changes appear before the next upstream refresh.",
             {"itemHash": {"type": "integer", "minimum": 1},
              "instanceId": _TEXT, "characterId": _TEXT, "snapshot": _TEXT,
              "location": {"type": "string", "enum": ["vault", "profile", "carried", "equipped", "postmaster", "currency"]},
-             "refresh": {"type": "boolean"}, "details": {"type": "boolean"}, **_PAGE},
+             "refresh": {"type": "boolean"}, "details": {"type": "boolean"},
+             "detail": {"type": "string", "enum": ["summary", "analysis", "full"]}, **_PAGE},
             [], paged=False), _tool(
             vendors, "Character vendor directory. Filter by vendorName or vendorHash for offers, "
             "or itemHash across all vendors. Pass snapshot with nextOffset. Restart on restart=true.",
