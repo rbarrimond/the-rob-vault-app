@@ -10,7 +10,7 @@ from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError, Ht
 from azure.storage.blob import ContainerClient
 
 
-_SNAPSHOT_SCHEMA = "1"
+_SNAPSHOT_SCHEMA = "2"
 
 
 def interval(idle, playing):
