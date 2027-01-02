@@ -190,7 +190,7 @@ def plan(action, args, data, rows, loadouts):
     if action == "lock" and item and (item["location"] == "vault" or item["characterId"] == character):
         locked = args["locked"]
         return [Action(action, "Items/SetLockState", dict(itemId=iid, characterId=character, state=locked),
-                       lambda _: [_effect("lock", iid, locked)])], resources
+                       lambda _: [_effect("lock", iid, locked)])], {iid}
     if not item or item["characterId"] != character:
         raise MoveUnavailable("Item is missing from the requested character")
     if action == "move":

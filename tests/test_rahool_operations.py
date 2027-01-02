@@ -211,3 +211,33 @@ def test_explicit_detail_respects_post_write_deferral(setup_move, monkeypatch):
     assert row["itemDetailsStatus"] == "deferred"
     assert row["raw"]["supplemental"] is None
     lookup.assert_not_called()
+
+
+def test_transfer_item_not_found_is_terminal_even_with_http_500(setup_move):
+    _, post, _ = setup_move
+    error = Mock(ok=False, status_code=500, is_redirect=False)
+    error.json.return_value = {"ErrorCode": 1623, "ErrorStatus": "DestinyItemNotFound"}
+    post.side_effect = [error, post.return_value]
+    arguments = dict(characterId="1", instanceId="100", itemHash=42, toVault=True)
+
+    result = operations.execute("transfer", _OPERATION, **arguments)
+    assert result["status"] == "rejected"
+    assert result["steps"][0]["errorCode"] == 1623
+    assert operations.execute("transfer", _OPERATION, **arguments) == result
+    assert operations.execute("transfer", "22345678-1234-1234-1234-123456789abc",
+                              **arguments)["status"] == "accepted"
+    assert post.call_count == 2
+
+
+def test_unknown_transfer_blocks_lock_only_for_its_item(setup_move):
+    store, post, _ = setup_move
+    store.create_entity({"PartitionKey": "owner-99", "RowKey": _OPERATION,
+                         "status": "unknown", "sequence": 1, "steps": "[]",
+                         "resources": '["100", "character:1", "character:2"]'})
+    lock_operation = "22345678-1234-1234-1234-123456789abc"
+
+    with pytest.raises(operations.MoveUnavailable, match="unresolved outcome"):
+        operations.execute("lock", lock_operation, characterId="1", instanceId="100", locked=True)
+    post.assert_not_called()
+    assert operations.execute("lock", lock_operation, characterId="2",
+                              instanceId="200", locked=True)["status"] == "accepted"
