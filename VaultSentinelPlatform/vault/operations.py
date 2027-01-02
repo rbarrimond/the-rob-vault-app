@@ -20,6 +20,7 @@ _VAULT_BUCKET = 138197802
 _ACTION_INTERVAL = 0.1
 _RECONCILIATION_WINDOW = 120
 _DESTINY_ITEM_NOT_FOUND = 1623
+_SOCKET_ENDPOINT = "Items/InsertSocketPlugFree"
 
 
 class MoveUnavailable(ValueError):
@@ -108,10 +109,13 @@ def _post(manager, session, endpoint, body):
 
 
 def _result(record):
-    return {"operationId": record["RowKey"], "status": record["status"],
-            "steps": json.loads(record["steps"]),
-            "lastConfirmed": json.loads(record["effect"]) if record.get("effect") else None,
-            "confirmedEffects": _record_effects(record)}
+    result = {"operationId": record["RowKey"], "status": record["status"],
+              "steps": json.loads(record["steps"]),
+              "lastConfirmed": json.loads(record["effect"]) if record.get("effect") else None,
+              "confirmedEffects": _record_effects(record)}
+    if "unattemptedStepCount" in record:
+        result["unattemptedStepCount"] = record["unattemptedStepCount"]
+    return result
 
 
 def move_and_equip(operationId, instanceId, sourceCharacterId, targetCharacterId):
@@ -150,6 +154,12 @@ def execute(action, operationId, **arguments):
                                       sort_keys=True, separators=(",", ":"))
             if previous != signature:
                 raise MoveUnavailable("Operation ID is already bound to different arguments")
+            if record["status"] == "unknown" and _socket_completed_at(record) is not None:
+                data = polling.read_prepared(member, "profile")
+                if data:
+                    history = [record]
+                    project(data, history)
+                    record = history[0]
             return _result(record)
 
         history = receipts(member)
@@ -222,6 +232,9 @@ def execute(action, operationId, **arguments):
             steps.append({"action": step.name, **result})
             record["steps"] = json.dumps(steps)
             status = result["status"]
+            if status == "unknown" and step.endpoint == _SOCKET_ENDPOINT:
+                record["unresolvedSocket"] = json.dumps(step.confirmed(result)[0])
+                record["unattemptedStepCount"] = len(actions) - index - 1
             had_rejection |= status == "rejected"
             keep_going = status == "accepted" or (step.continue_on_rejection and status == "rejected")
             if keep_going and index < len(actions) - 1:
@@ -310,6 +323,57 @@ def prepared_loadouts(data):
             for character, slots in (data.get("profile", {}).get("loadouts") or {}).items()}
 
 
+def _socket_completed_at(record):
+    return json.loads(record.get("endpointTimes", "{}")).get(_SOCKET_ENDPOINT)
+
+
+def _socket_outcome(record, steps):
+    """Recover a resolved plug hash from the receipt or a legacy numeric request."""
+    if "unresolvedSocket" in record:
+        return json.loads(record["unresolvedSocket"]), record["unattemptedStepCount"]
+    action, args = json.loads(record.get("signature", "[null, {}]"))
+    if action != "socket" or len(steps) > len(args["plugs"]):
+        return None
+    plug = args["plugs"][len(steps) - 1]["plug"]
+    if isinstance(plug, str) and plug.isascii() and plug.isdigit():
+        plug = int(plug)
+    slot = args["plugs"][len(steps) - 1]["socketIndex"]
+    if type(plug) is not int or steps[-1]["action"] != f"socket:{slot}":
+        return None
+    return (dict(kind="socket", target=args["instanceId"], slot=slot, value=plug),
+            len(args["plugs"]) - len(steps))
+
+
+def _reconcile_socket(record, minted, observed):
+    if record["status"] != "unknown" or not hasattr(record, "metadata"):
+        return record
+    completed = _socket_completed_at(record)
+    if completed is None or minted <= completed:
+        return record
+    steps = json.loads(record["steps"])
+    if not steps or steps[-1]["status"] != "unknown" or not steps[-1]["action"].startswith("socket:"):
+        return record
+    outcome = _socket_outcome(record, steps)
+    if outcome is None:
+        return record
+    effect, remaining = outcome
+    if not _matches(effect, observed, {}):
+        return record
+
+    steps[-1].update(status="observed", responseStatus="unknown")
+    effects = [*_record_effects(record), {**effect, "acceptedAt": completed}]
+    partial = remaining or any(step["status"] == "rejected" for step in steps)
+    updated = {**record, "status": "partial" if partial else "reconciled",
+               "steps": json.dumps(steps), "effects": json.dumps(effects),
+               "unattemptedStepCount": remaining, "observedAt": minted, "acceptedAt": completed}
+    try:
+        table().update_entity(updated, mode=UpdateMode.REPLACE, etag=record.metadata["etag"],
+                              match_condition=MatchConditions.IfNotModified)
+    except AzureError:
+        return record
+    return updated
+
+
 def project(data, history):
     """Apply the latest confirmed effect per field to a prepared Bungie view."""
     items = {row["instanceId"]: row for row in data["rows"] if row["instanceId"]}
@@ -318,9 +382,12 @@ def project(data, history):
     observed_loadouts = dict(loadouts)
     minted_at = data.get("sourceMintedAt")
     try:
-        minted = datetime.fromisoformat(minted_at).timestamp() if minted_at else 0
+        source_time = datetime.fromisoformat(minted_at) if minted_at else None
+        minted = source_time.timestamp() if source_time and source_time.tzinfo else 0
     except ValueError:
         minted = 0
+    for index, record in enumerate(history):
+        history[index] = _reconcile_socket(record, minted, observed)
     latest = {}
     for record in sorted(history, key=lambda row: row["sequence"]):
         for effect in _record_effects(record):
