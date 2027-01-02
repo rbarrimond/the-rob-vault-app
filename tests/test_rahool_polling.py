@@ -120,3 +120,44 @@ def test_shared_item_detail_reuses_recent_read_and_expires_after_a_write(monkeyp
     assert polling.shared("1", "item-details/99", fetch, minimum_checked=99) == (payload, 100)
     fetch.assert_called_once_with(payload)
     assert blob.set_blob_metadata.call_args.args[0]["checked"] == "100"
+
+
+def test_older_bungie_profile_cannot_replace_newer_sockets(monkeypatch, caplog):
+    import logging
+
+    monkeypatch.setenv("RAHOOL_OWNER_OID", "test")
+    monkeypatch.setattr(polling.time, "time", lambda: 100)
+    client = Mock()
+    monkeypatch.setattr(polling, "container", lambda: client)
+    blob = client.get_blob_client.return_value
+    props = Mock(size=42, metadata={"schema": polling._PROFILE_SNAPSHOT_SCHEMA, "checked": "90"})
+    blob.get_blob_properties.return_value = props
+    stream = blob.download_blob.return_value
+    stream.properties = props
+    newest = {"sourceMintedAt": "2027-01-02T04:20:23Z", "rows": [{"sockets": [{"plugHash": 12}]}]}
+    older = {"sourceMintedAt": "2027-01-02T04:20:22Z", "rows": [{"sockets": [{"plugHash": 10}]}]}
+    stream.readall.return_value = gzip.compress(json.dumps(newest).encode())
+    fetch = Mock(return_value=older)
+
+    with caplog.at_level(logging.INFO, logger=polling.__name__):
+        assert polling.shared("1", "profile", fetch, force=True) == (newest, 100)
+    fetch.assert_called_once_with(newest)
+    blob.upload_blob.assert_not_called()
+    assert blob.set_blob_metadata.call_args.args[0]["checked"] == "100"
+    assert 'olderProfile' in caplog.text
+
+
+def test_timer_reconciles_with_published_profile(monkeypatch):
+    from VaultSentinelPlatform.vault import rahool, operations
+
+    data = {"sourceMintedAt": "2027-01-02T04:20:23Z"}
+    receipts = [{"status": "unknown"}]
+    monkeypatch.setenv("RAHOOL_MEMBERSHIP_ID", "1")
+    monkeypatch.setattr(polling, "tick", Mock(return_value=data))
+    monkeypatch.setattr(operations, "enabled", lambda: True)
+    monkeypatch.setattr(operations, "receipts", Mock(return_value=receipts))
+    monkeypatch.setattr(operations, "project", Mock())
+
+    rahool.poll()
+    polling.tick.assert_called_once_with("1", rahool._fetch)
+    operations.project.assert_called_once_with(data, receipts)

@@ -30,7 +30,12 @@ _SOCKETS = "getBansheeSockets"
 _ARMOR = "searchBansheeArmor"
 _ARMOR_SOCKETS = "getBansheeArmorSockets"
 _MOVE = "moveAndEquipRahoolItem"
-_KNOWN = (_MOVE, *rahool_tools.ACTIONS, "getRahoolLoadouts", _COSTS, _CALCULATE, _SEARCH, _SOCKETS, _ARMOR, _ARMOR_SOCKETS, _SCHEMA, _QUERY)
+_INVENTORY_READ = "searchRahoolInventory"
+_VENDOR_READ = "searchRahoolVendors"
+_PROFILE_READ = "getRahoolProfile"
+_LOADOUT_READ = "getRahoolLoadouts"
+_KNOWN = (_MOVE, *rahool_tools.ACTIONS, _INVENTORY_READ, _VENDOR_READ, _PROFILE_READ, _LOADOUT_READ,
+          _COSTS, _CALCULATE, _SEARCH, _SOCKETS, _ARMOR, _ARMOR_SOCKETS, _SCHEMA, _QUERY)
 _TEXT = {"type": "string", "minLength": 1, "maxLength": 128}
 _HASH = {"type": "integer", "minimum": 1, "maximum": 4294967295}
 _SLOT = {"type": "integer", "minimum": 0, "maximum": 65535}
@@ -218,10 +223,7 @@ async def call_query_tool(name, arguments):
 
 def _with_inventory(catalog_tools, dispatch, *, allow_write=False):
     server = Server("VaultSentinelMCP", version="1.3.0")
-    name = "searchRahoolInventory"
-    vendors = "searchRahoolVendors"
-    profile = "getRahoolProfile"
-    loadouts = "getRahoolLoadouts"
+    name, vendors, profile, loadouts = _INVENTORY_READ, _VENDOR_READ, _PROFILE_READ, _LOADOUT_READ
 
     @server.list_tools()
     async def tools():

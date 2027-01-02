@@ -2,6 +2,7 @@
 from datetime import datetime
 import gzip
 import json
+import logging
 import os
 import time
 from functools import lru_cache
@@ -14,6 +15,7 @@ from azure.storage.blob import ContainerClient
 _PROFILE_SNAPSHOT_SCHEMA = "4"
 _ITEM_SNAPSHOT_SCHEMA = "1"
 _VENDOR_SNAPSHOT_SCHEMA = "2"
+_LOG = logging.getLogger(__name__)
 
 
 def interval(idle, playing):
@@ -71,6 +73,19 @@ def _lease(blob, background):
             time.sleep(0.25)
 
 
+def profile_minted_at(data):
+    try:
+        date = datetime.fromisoformat(data.get("sourceMintedAt"))
+        return date.timestamp() if date.tzinfo else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _snapshot_event(resource, background, outcome, **fields):
+    _LOG.info("RahoolSnapshot %s", json.dumps(
+        dict(resource=resource, background=background, outcome=outcome, **fields), separators=(",", ":")))
+
+
 def shared(member, resource, fetch, *, force=False, period=30, background=False, minimum_checked=0):
     is_profile = resource == "profile"
     is_item = resource.startswith("item-details/")
@@ -104,22 +119,35 @@ def shared(member, resource, fetch, *, force=False, period=30, background=False,
         stream = blob.download_blob(lease=lease)
         return json.loads(gzip.decompress(stream.readall())), float(stream.properties.metadata["checked"])
 
+    resource_type = "profile" if is_profile else "item" if is_item else "vendor"
     if fresh(props):
-        if background:
-            return props.metadata
-        return read()
+        _snapshot_event(resource_type, background, "cacheHit")
+        return None if background else read()
     lease = _lease(blob, background)
     if lease is None:
-        return {}
+        _snapshot_event(resource_type, background, "leaseBusy")
+        return None
     try:
         props = blob.get_blob_properties()
         if fresh(props):
-            if background:
-                return props.metadata
-            return read(lease)
+            _snapshot_event(resource_type, background, "cacheHit")
+            return None if background else read(lease)
         previous = read(lease)[0] if prepared(props) else None
         checked = time.time()
-        result = fetch(previous)
+        started = time.monotonic()
+        try:
+            result = fetch(previous)
+        except Exception:
+            _snapshot_event(resource_type, background, "fetchFailed",
+                            elapsedMs=round(1000 * (time.monotonic() - started), 2))
+            raise
+        outcome = "fetched"
+        candidate_minted = profile_minted_at(result) if is_profile else None
+        if is_profile and previous and candidate_minted < profile_minted_at(previous):
+            outcome = "olderProfile"
+            result = previous
+        _snapshot_event(resource_type, background, outcome, sourceMintedAt=candidate_minted,
+                        elapsedMs=round(1000 * (time.monotonic() - started), 2))
         metadata = {"schema": schema, "checked": str(checked),
                     "playing": "1" if result.get("playing") else "0"}
         if is_vendor:
@@ -129,7 +157,7 @@ def shared(member, resource, fetch, *, force=False, period=30, background=False,
         else:
             body = gzip.compress(json.dumps(result, separators=(",", ":")).encode(), compresslevel=1)
             blob.upload_blob(body, metadata=metadata, overwrite=True, lease=lease)
-        return metadata if background else (result, checked)
+        return result if background else (result, checked)
     finally:
         lease.release()
 
@@ -150,7 +178,7 @@ def tick(member, fetch):
     except ResourceNotFoundError:
         playing = False
     # Allow for timer jitter around each 30-second boundary.
-    shared(member, "profile", lambda previous: fetch(member, "profile", previous),
+    return shared(member, "profile", lambda previous: fetch(member, "profile", previous),
            period=interval(idle, playing) - 2, background=True)
 
 

@@ -129,7 +129,9 @@ def _read(member, resource, refresh, previous=None):
 
 def poll():
     member = os.environ["RAHOOL_MEMBERSHIP_ID"]
-    polling.tick(member, _fetch)
+    data = polling.tick(member, _fetch)
+    if data and operations.enabled():
+        operations.project(data, operations.receipts(member))
 
 
 def _component(profile, key):

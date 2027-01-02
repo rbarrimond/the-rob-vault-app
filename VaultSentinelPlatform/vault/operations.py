@@ -1,10 +1,12 @@
 """Execute Bungie actions and publish their confirmed effects for lazy reads."""
 import json
+import logging
 import os
 import re
 import time
-from datetime import datetime
+from email.utils import parsedate_to_datetime
 from functools import lru_cache
+from urllib3.exceptions import ReadTimeoutError
 
 import requests
 from azure.core import MatchConditions
@@ -21,6 +23,7 @@ _ACTION_INTERVAL = 0.1
 _RECONCILIATION_WINDOW = 120
 _DESTINY_ITEM_NOT_FOUND = 1623
 _SOCKET_ENDPOINT = "Items/InsertSocketPlugFree"
+_LOG = logging.getLogger(__name__)
 
 
 class MoveUnavailable(ValueError):
@@ -70,21 +73,79 @@ def _lease(member):
     return blob.acquire_lease(lease_duration=60)
 
 
-def _post(manager, session, endpoint, body):
+def _socket_event(phase, operation_id, **fields):
+    _LOG.info("RahoolSocket %s", json.dumps(
+        dict(phase=phase, operationId=operation_id, **fields), separators=(",", ":")))
+
+
+def _retry_after(header):
+    if not isinstance(header, str):
+        return None
+    try:
+        return max(0, int(header))
+    except ValueError:
+        try:
+            date = parsedate_to_datetime(header)
+            return max(0, date.timestamp() - time.time()) if date.tzinfo else None
+        except (ValueError, TypeError, OverflowError):
+            return None
+
+
+def _transport_reason(exc):
+    if isinstance(exc, requests.exceptions.ConnectTimeout):
+        return "connectTimeout"
+    if isinstance(exc, requests.exceptions.ReadTimeout) or any(
+            isinstance(cause, ReadTimeoutError) for cause in exc.args):
+        return "readTimeout"
+    if isinstance(exc, requests.exceptions.Timeout):
+        return "timeout"
+    return "transportError"
+
+
+def _post(manager, session, endpoint, body, diagnostics=None):
+    response = None
     try:
         response = requests.post(
             f"{manager.api_base}/Destiny2/Actions/{endpoint}/",
             json={**body, "membershipType": int(session["membership_type"])},
             headers={"X-API-Key": manager.api_key, "Authorization": "Bearer " + session["access_token"]},
-            timeout=manager.timeout, allow_redirects=False,
+            timeout=manager.timeout, allow_redirects=False, **({"stream": True} if diagnostics is not None else {}),
         )
+        if diagnostics is not None:
+            diagnostics.update(responsePhase="headers", headersAt=time.time(),
+                               httpStatus=response.status_code,
+                               retryAfterSeconds=_retry_after(response.headers.get("Retry-After")))
         envelope = response.json()
         code = envelope["ErrorCode"]
-        if not isinstance(code, int) or isinstance(code, bool):
+        if type(code) is not int:
             raise ValueError("Invalid Bungie response")
-    except (requests.RequestException, ValueError, KeyError, TypeError):
+    except requests.exceptions.JSONDecodeError:
+        if diagnostics is not None:
+            diagnostics.update(responsePhase="body", reason="invalidJson")
         return {"status": "unknown"}
-    if code == 1 and response.ok:
+    except requests.RequestException as exc:
+        if diagnostics is not None:
+            diagnostics["reason"] = _transport_reason(exc)
+        return {"status": "unknown"}
+    except (ValueError, KeyError, TypeError):
+        if diagnostics is not None:
+            if response is None:
+                diagnostics["reason"] = "invalidRequest"
+            else:
+                diagnostics.update(responsePhase="body", reason="invalidEnvelope")
+        return {"status": "unknown"}
+    finally:
+        if diagnostics is not None and response is not None:
+            response.close()
+    error_status = envelope.get("ErrorStatus")
+    if diagnostics is not None:
+        diagnostics.update(responsePhase="envelope", errorCode=code)
+        if isinstance(error_status, str) and re.fullmatch(r"[A-Za-z0-9_]{1,80}", error_status):
+            diagnostics["errorStatus"] = error_status
+        throttle = envelope.get("ThrottleSeconds")
+        if type(throttle) is int:
+            diagnostics["throttleSeconds"] = throttle
+    if code == 1 and 200 <= response.status_code < 300:
         result = {"status": "accepted"}
         if endpoint == "Items/EquipItems":
             payload = envelope.get("Response")
@@ -95,7 +156,6 @@ def _post(manager, session, endpoint, body):
                 and "itemInstanceId" in entry and "equipStatus" in entry
             ] if isinstance(results, list) else []
         return result
-    error_status = envelope.get("ErrorStatus")
     item_not_found = (endpoint == "Items/TransferItem" and code == _DESTINY_ITEM_NOT_FOUND
                       and error_status == "DestinyItemNotFound")
     if code == 1 or response.is_redirect:
@@ -173,6 +233,10 @@ def execute(action, operationId, **arguments):
                 continue
             blocked = json.loads(row["resources"]) if "resources" in row else [row["instanceId"]]
             if set(blocked) & resources:
+                completed = _socket_completed_at(row)
+                if completed is not None:
+                    _socket_event("guarded", row["RowKey"], blockedOperationId=operationId,
+                                  guardAgeMs=round(1000 * (time.time() - completed)))
                 raise MoveUnavailable("A previous action on this item or character has an unresolved outcome")
 
         if not actions:
@@ -195,7 +259,7 @@ def execute(action, operationId, **arguments):
         for previous in history:
             for endpoint, timestamp in json.loads(previous.get("endpointTimes", "{}")).items():
                 last_endpoints[endpoint] = max(timestamp, last_endpoints.get(endpoint, 0))
-        endpoint_times = {}
+        endpoint_times, socket_diagnostics = {}, []
         for index, step in enumerate(actions):
             lease.renew()
             now = time.time()
@@ -203,8 +267,22 @@ def execute(action, operationId, **arguments):
                        min(step.interval, last_endpoints.get(step.endpoint, 0) + step.interval - now))
             if wait > 0:
                 time.sleep(wait)
-            result = _post(manager, session, step.endpoint, step.body)
-            last_endpoints[step.endpoint] = endpoint_times[step.endpoint] = time.time()
+            if step.endpoint == _SOCKET_ENDPOINT:
+                started = time.monotonic()
+                diagnostics = dict(responsePhase="noHeaders", dispatchedAt=time.time())
+                _socket_event("dispatch", operationId, step=index, plannedSteps=len(actions),
+                              **diagnostics)
+                result = _post(manager, session, step.endpoint, step.body, diagnostics)
+                completed = time.time()
+                observed = dict(step=index, status=result["status"], completedAt=completed,
+                                elapsedMs=round(1000 * (time.monotonic() - started), 2), **diagnostics)
+                _socket_event("response", operationId, plannedSteps=len(actions), **observed)
+                socket_diagnostics.append(observed)
+                record["socketDiagnostics"] = json.dumps(socket_diagnostics, separators=(",", ":"))
+            else:
+                result = _post(manager, session, step.endpoint, step.body)
+                completed = time.time()
+            last_endpoints[step.endpoint] = endpoint_times[step.endpoint] = completed
             record["endpointTimes"] = json.dumps(endpoint_times)
             if result["status"] == "accepted":
                 accepted_at = time.time()
@@ -246,6 +324,8 @@ def execute(action, operationId, **arguments):
             try:
                 store.update_entity(record, mode=UpdateMode.REPLACE)
             except AzureError:
+                if step.endpoint == _SOCKET_ENDPOINT:
+                    _socket_event("publishFailed", operationId, step=index, status=record["status"])
                 return {**_result(record), "published": False}
             if not keep_going:
                 break
@@ -371,6 +451,10 @@ def _reconcile_socket(record, minted, observed):
                               match_condition=MatchConditions.IfNotModified)
     except AzureError:
         return record
+    _socket_event("reconciled", record["RowKey"], socket=effect["slot"],
+                  status=updated["status"], remaining=remaining, sourceMintedAt=minted,
+                  observedLatencyMs=round(1000 * (minted - completed)),
+                  guardAgeMs=round(1000 * (time.time() - completed)))
     return updated
 
 
@@ -380,12 +464,7 @@ def project(data, history):
     loadouts = prepared_loadouts(data)
     observed = dict(items)
     observed_loadouts = dict(loadouts)
-    minted_at = data.get("sourceMintedAt")
-    try:
-        source_time = datetime.fromisoformat(minted_at) if minted_at else None
-        minted = source_time.timestamp() if source_time and source_time.tzinfo else 0
-    except ValueError:
-        minted = 0
+    minted = polling.profile_minted_at(data)
     for index, record in enumerate(history):
         history[index] = _reconcile_socket(record, minted, observed)
     latest = {}
@@ -394,16 +473,18 @@ def project(data, history):
             key = (effect["kind"], effect["target"], effect.get("slot"))
             latest.pop(key, None)
             latest[key] = (record, effect)
-    pending, caught_up = set(), {}
+    pending, caught_up, socket_observations = set(), {}, {}
     for record, effect in latest.values():
         operation_id = record["RowKey"]
         if record.get("reconciledAt", 0) and minted >= record["reconciledAt"]:
             continue
         accepted = effect["acceptedAt"]
         wait = 60 if effect["kind"] == "refresh" else _RECONCILIATION_WINDOW
-        if minted >= accepted and (
-                minted >= accepted + wait or _matches(effect, observed, observed_loadouts)):
+        matches = minted >= accepted and _matches(effect, observed, observed_loadouts)
+        if minted >= accepted and (minted >= accepted + wait or matches):
             caught_up[operation_id] = record
+            if effect["kind"] == "socket":
+                socket_observations.setdefault(operation_id, []).append((effect["slot"], accepted, matches))
             continue
         _apply(effect, items, loadouts)
         pending.add(operation_id)
@@ -413,6 +494,10 @@ def project(data, history):
                 table().update_entity({**record, "reconciledAt": minted}, mode=UpdateMode.REPLACE,
                                       etag=record.metadata["etag"],
                                       match_condition=MatchConditions.IfNotModified)
+                for socket, accepted, matches in socket_observations.get(operation_id, ()):
+                    _socket_event("profileObserved" if matches else "overlayExpired", operation_id,
+                                  socket=socket, sourceMintedAt=minted,
+                                  observedLatencyMs=round(1000 * (minted - accepted)))
             except AzureError:
                 pass
     if not pending:
