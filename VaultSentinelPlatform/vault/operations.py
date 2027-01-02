@@ -19,6 +19,7 @@ _SETTINGS = ("RAHOOL_WRITE_API_KEY", "RAHOOL_WRITE_CLIENT_ID", "RAHOOL_WRITE_CLI
 _VAULT_BUCKET = 138197802
 _ACTION_INTERVAL = 0.1
 _RECONCILIATION_WINDOW = 120
+_DESTINY_ITEM_NOT_FOUND = 1623
 
 
 class MoveUnavailable(ValueError):
@@ -93,11 +94,16 @@ def _post(manager, session, endpoint, body):
                 and "itemInstanceId" in entry and "equipStatus" in entry
             ] if isinstance(results, list) else []
         return result
-    if response.status_code == 408 or response.status_code >= 500 or "timeout" in str(envelope.get("ErrorStatus", "")).lower():
-        return {"status": "unknown", "errorCode": code}
+    error_status = envelope.get("ErrorStatus")
+    item_not_found = (endpoint == "Items/TransferItem" and code == _DESTINY_ITEM_NOT_FOUND
+                      and error_status == "DestinyItemNotFound")
     if code == 1 or response.is_redirect:
-        return {"status": "unknown"}
-    return {"status": "rejected", "errorCode": code, "errorStatus": envelope.get("ErrorStatus"),
+        return {"status": "unknown", "httpStatus": response.status_code}
+    if not item_not_found and (response.status_code == 408 or response.status_code >= 500
+                               or "timeout" in str(error_status).lower()):
+        return {"status": "unknown", "errorCode": code, "errorStatus": error_status,
+                "httpStatus": response.status_code}
+    return {"status": "rejected", "errorCode": code, "errorStatus": error_status,
             "throttleSeconds": envelope.get("ThrottleSeconds")}
 
 
