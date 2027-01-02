@@ -241,3 +241,49 @@ def test_unknown_transfer_blocks_lock_only_for_its_item(setup_move):
     post.assert_not_called()
     assert operations.execute("lock", lock_operation, characterId="2",
                               instanceId="200", locked=True)["status"] == "accepted"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_fresh_raw_socket_observation_releases_partial_batch(setup_move, legacy):
+    from datetime import datetime, timezone
+    import json
+
+    from azure.data.tables import TableEntity
+
+    store, post, _ = setup_move
+    data = operations.polling.read_prepared("99", "profile")
+    sockets = data["rows"][0]["sockets"]
+    sockets.append({"plugHash": 11})
+    arguments = dict(characterId="1", instanceId="100",
+                     plugs=[{"socketIndex": 0, "plug": 12}, {"socketIndex": 1, "plug": 13}])
+    post.side_effect = operations.requests.Timeout()
+    result = operations.execute("socket", _OPERATION, **arguments)
+    assert result["status"] == "unknown"
+    assert result["unattemptedStepCount"] == 1
+    post.assert_called_once()
+
+    key = ("owner-99", _OPERATION)
+    receipt = TableEntity(store.rows[key])
+    receipt.metadata["etag"] = "socket-etag"
+    completed = json.loads(receipt["endpointTimes"])["Items/InsertSocketPlugFree"]
+    if legacy:
+        del receipt["unresolvedSocket"]
+        del receipt["unattemptedStepCount"]
+    store.rows[key] = receipt
+    for elapsed, plug in [(-1, 12), (1, 10), (1, 12)]:
+        data["sourceMintedAt"] = datetime.fromtimestamp(completed + elapsed, timezone.utc).isoformat()
+        sockets[0]["plugHash"] = plug
+        result = operations.execute("socket", _OPERATION, **arguments)
+        assert result["status"] == ("partial" if (elapsed, plug) == (1, 12) else "unknown")
+
+    assert result["steps"] == [{"action": "socket:0", "status": "observed", "responseStatus": "unknown"}]
+    assert result["unattemptedStepCount"] == 1
+    assert result["confirmedEffects"][0]["value"] == 12
+    assert store.rows[key]["status"] == "partial"
+    post.assert_called_once()
+
+    post.side_effect = None
+    result = operations.execute("socket", "22345678-1234-1234-1234-123456789abc",
+                                **{**arguments, "plugs": arguments["plugs"][1:]})
+    assert result["status"] == "accepted"
+    assert post.call_count == 2
