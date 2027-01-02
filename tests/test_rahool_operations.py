@@ -287,3 +287,162 @@ def test_fresh_raw_socket_observation_releases_partial_batch(setup_move, legacy)
                                 **{**arguments, "plugs": arguments["plugs"][1:]})
     assert result["status"] == "accepted"
     assert post.call_count == 2
+
+
+@pytest.mark.parametrize("failure, reason, phase, http_status", [
+    ("connect", "connectTimeout", "noHeaders", None),
+    ("read", "readTimeout", "noHeaders", None),
+    ("body", "readTimeout", "headers", 200),
+    ("json", "invalidJson", "body", 429),
+    ("envelope", "invalidEnvelope", "body", 200),
+])
+def test_socket_response_failure_keeps_precise_diagnostics(setup_move, caplog, failure, reason,
+                                                          phase, http_status):
+    import json
+    import logging
+
+    from urllib3.exceptions import ReadTimeoutError
+
+    store, post, _ = setup_move
+    response = post.return_value
+    response.headers = {"Retry-After": "3"}
+    if failure == "connect":
+        post.side_effect = operations.requests.exceptions.ConnectTimeout()
+    elif failure == "read":
+        post.side_effect = operations.requests.exceptions.ReadTimeout()
+    elif failure == "body":
+        response.json.side_effect = operations.requests.ConnectionError(ReadTimeoutError(None, None, "body stalled"))
+    elif failure == "json":
+        response.status_code = 429
+        response.json.side_effect = operations.requests.exceptions.JSONDecodeError("bad JSON", "", 0)
+    else:
+        response.json.return_value = {"ErrorCode": True}
+
+    arguments = dict(characterId="1", instanceId="100", plugs=[{"socketIndex": 0, "plug": 12}])
+    with caplog.at_level(logging.INFO, logger=operations.__name__):
+        result = operations.execute("socket", _OPERATION, **arguments)
+    assert result["status"] == "unknown"
+    attempts = json.loads(store.rows["owner-99", _OPERATION]["socketDiagnostics"])
+    attempt, = attempts
+    assert (attempt["reason"], attempt["responsePhase"], attempt.get("httpStatus")) == (
+        reason, phase, http_status)
+    assert any('"' + reason + '"' in record.message for record in caplog.records)
+    if http_status is not None:
+        assert attempt["retryAfterSeconds"] == 3
+        response.close.assert_called_once()
+    post.assert_called_once()
+
+
+def test_socket_batch_acceptance_does_not_wait_for_inventory(setup_move):
+    _, post, get = setup_move
+    data = operations.polling.read_prepared("99", "profile")
+    data["rows"][0]["sockets"].append({"plugHash": 11})
+    data["sourceMintedAt"] = "2020-01-01T00:00:00Z"
+    outcome = operations.execute("socket", _OPERATION, characterId="1", instanceId="100",
+                                 plugs=[{"socketIndex": 0, "plug": 12}, {"socketIndex": 1, "plug": 13}])
+    assert outcome["status"] == "accepted"
+    assert [step["status"] for step in outcome["steps"]] == ["accepted", "accepted"]
+    assert post.call_count == 2
+    assert operations.execute("socket", _OPERATION, characterId="1", instanceId="100",
+                              plugs=[{"socketIndex": 0, "plug": 12}, {"socketIndex": 1, "plug": 13}]) == outcome
+    assert post.call_count == 2
+    get.assert_not_called()
+
+
+def test_socket_ack_lost_before_journal_update_does_not_redispatch(setup_move, monkeypatch):
+    from azure.core.exceptions import AzureError
+
+    store, post, _ = setup_move
+    monkeypatch.setattr(store, "update_entity", Mock(side_effect=AzureError("write interrupted")))
+    arguments = dict(characterId="1", instanceId="100", plugs=[{"socketIndex": 0, "plug": 12}])
+    result = operations.execute("socket", _OPERATION, **arguments)
+    assert result["status"] == "accepted" and result["published"] is False
+    assert operations.execute("socket", _OPERATION, **arguments)["status"] == "inFlight"
+    post.assert_called_once()
+
+
+def test_existing_timer_releases_socket_guard_without_a_connector_read(setup_move, monkeypatch):
+    import json
+    from datetime import datetime, timezone
+
+    from azure.data.tables import TableEntity
+
+    store, post, _ = setup_move
+    data = operations.polling.read_prepared("99", "profile")
+    arguments = dict(characterId="1", instanceId="100", plugs=[{"socketIndex": 0, "plug": 12}])
+    post.side_effect = operations.requests.exceptions.ReadTimeout()
+    assert operations.execute("socket", _OPERATION, **arguments)["status"] == "unknown"
+
+    key = ("owner-99", _OPERATION)
+    receipt = TableEntity(store.rows[key])
+    receipt.metadata["etag"] = "socket-etag"
+    store.rows[key] = receipt
+    completed = json.loads(receipt["endpointTimes"])["Items/InsertSocketPlugFree"]
+    data["sourceMintedAt"] = datetime.fromtimestamp(completed + 1, timezone.utc).isoformat()
+    data["rows"][0]["sockets"][0]["plugHash"] = 12
+
+    timer_fetch = Mock(return_value=data)
+    monkeypatch.setattr(operations.polling, "tick", timer_fetch)
+    rahool.poll()
+    timer_fetch.assert_called_once()
+    assert store.rows[key]["status"] == "reconciled"
+    assert operations.execute("socket", _OPERATION, **arguments)["status"] == "reconciled"
+    post.assert_called_once()
+
+
+def test_valid_bungie_throttle_response_is_rejected_without_redelivery(setup_move):
+    import json
+
+    store, post, _ = setup_move
+    response = post.return_value
+    response.status_code = 429
+    response.headers = {"Retry-After": "3"}
+    response.json.return_value = {"ErrorCode": 36, "ErrorStatus": "ThrottleLimitExceeded", "ThrottleSeconds": 3}
+    arguments = dict(characterId="1", instanceId="100", plugs=[{"socketIndex": 0, "plug": 12}])
+    result = operations.execute("socket", _OPERATION, **arguments)
+    assert result["status"] == "rejected"
+    assert result["steps"][0]["throttleSeconds"] == 3
+    diagnostics, = json.loads(store.rows["owner-99", _OPERATION]["socketDiagnostics"])
+    assert (diagnostics["httpStatus"], diagnostics["retryAfterSeconds"]) == (429, 3)
+    assert operations.execute("socket", _OPERATION, **arguments) == result
+    post.assert_called_once()
+
+
+def test_redirect_success_envelope_does_not_acknowledge_socket(setup_move):
+    _, post, _ = setup_move
+    post.return_value.status_code = 302
+    post.return_value.is_redirect = True
+    result = operations.execute("socket", _OPERATION, characterId="1", instanceId="100",
+                                plugs=[{"socketIndex": 0, "plug": 12}])
+    assert result["status"] == "unknown"
+
+
+def test_cancelled_waiter_does_not_replay_inflight_socket_step(setup_move):
+    import asyncio
+    from threading import Event
+
+    store, post, _ = setup_move
+    dispatched, reply = Event(), Event()
+    arguments = dict(characterId="1", instanceId="100", plugs=[{"socketIndex": 0, "plug": 12}])
+
+    def bungie(*args, **kwargs):
+        dispatched.set()
+        assert reply.wait(2)
+        return post.return_value
+
+    post.side_effect = bungie
+
+    async def cancel_waiter():
+        task = asyncio.create_task(asyncio.to_thread(operations.execute, "socket", _OPERATION, **arguments))
+        try:
+            assert await asyncio.to_thread(dispatched.wait, 2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert store.rows["owner-99", _OPERATION]["status"] == "inFlight"
+        finally:
+            reply.set()
+
+    asyncio.run(cancel_waiter())  # The executor drains before the event loop exits.
+    assert operations.execute("socket", _OPERATION, **arguments)["status"] == "accepted"
+    post.assert_called_once()
